@@ -9,6 +9,9 @@
 
 **前端公式组件**：`KaTeX` 0.16.22（MIT，<https://github.com/KaTeX/KaTeX>）及 `markdown-it-texmath` 1.0.0（MIT，<https://github.com/goessner/markdown-it-texmath>）；许可全文分别见 `core/frontend/vendor_katex.LICENSE.txt` 和 `core/frontend/vendor_texmath.LICENSE.txt`。
 
+**操作台学习技能**：`personal-study-coach`（MIT，<https://github.com/jeremylinnnnn/personal-study-coach>）。随仓库分发的技能及许可位于 `tools/study_console/coach_skill/`。
+DeepSeek Harness 及其传递依赖由 `tools/study_console/install.ps1` 按同目录的 npm 锁文件安装。
+
 ---
 
 ## 0. 这个文件是干什么的

@@ -37,9 +37,9 @@ import time
 import uuid
 import webbrowser
 import zipfile                    # 卡 C-0080：只读 zip 中央目录（看包里有什么）
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from contextlib import closing
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
 
@@ -90,7 +90,7 @@ from core import kp_build as kp_build_mod  # noqa: E402
 from core import textbook_kp as textbook_kp_mod  # noqa: E402
 from core import textbook_batch as textbook_batch_mod  # noqa: E402
 from core import deck_chapter as deck_chapter_mod  # noqa: E402
-from core import question_bank  # noqa: E402
+from core import question_bank, question_exam_tags  # noqa: E402
 from core import ingest_knowledge as ingest_knowledge_mod  # noqa: E402
 from core import knowledge_links as knowledge_links_mod  # noqa: E402
 from core import knowledge_links_ai as knowledge_links_ai_mod  # noqa: E402
@@ -101,8 +101,11 @@ from core import search as search_mod, study  # noqa: E402
 from core import share as share_mod  # noqa: E402（卡 C-0080：课件分享包）
 from core import figure_cache as figure_cache_mod  # noqa: E402
 from core import subjects as subjects_mod  # noqa: E402（卡 C-0039：多学科）
+from core import school_timetable, study_console, study_coach, timetable  # noqa: E402
+from core.console_dashboard import DashboardConsole  # noqa: E402
 
-_lock = threading.Lock()
+_lock = threading.RLock()
+_console_dashboard = DashboardConsole(globals())
 
 
 # ====================================================================
@@ -115,7 +118,7 @@ _PREVIEW_JOIN = {}
 MAX_UPLOAD_BYTES = 256 * 1024 * 1024
 INGEST_TIMEOUT_S = 1800
 TEST_HOOKS: dict = {}
-_SCHEMA_PROBE_TABLES = ("meta", "documents", "chunks", "embeddings")
+_SCHEMA_PROBE_TABLES = ("meta", "documents", "chunks", "embeddings", "pdf_question_material")
 _CORE_FILES = ("ingest.py", "outline.py", "chunk.py", "search.py",
                "figures.py", "extract.py", "tables.py", "db.py", "config.py")
 _CODE_STAMP: float | None = None
@@ -250,7 +253,7 @@ def _schema_ready(c: sqlite3.Connection) -> bool:
     而 `db.init_db()` 不是（它要写库，见 `_conn()` 的说明）。
     """
     row = c.execute(
-        "SELECT COUNT(*) AS n FROM sqlite_master WHERE type='table' AND name IN (?,?,?,?)",
+        "SELECT COUNT(*) AS n FROM sqlite_master WHERE type='table' AND name IN (?,?,?,?,?)",
         _SCHEMA_PROBE_TABLES).fetchone()
     return int(row["n"]) == len(_SCHEMA_PROBE_TABLES)
 
@@ -325,7 +328,7 @@ def api_stats(conn):
 
 def api_docs(conn):
     rows = conn.execute(
-        'SELECT id, path, kind, title, role, corpus, n_chunks, n_chars, status,\n                  indexed_at, warnings\n           FROM documents ORDER BY role DESC, indexed_at DESC'
+        'SELECT id, path, kind, title, role, corpus, n_chunks, n_chars, status,\n                  indexed_at, warnings\n           FROM documents WHERE status <> \'coach_raw\' ORDER BY role DESC, indexed_at DESC'
     ).fetchall()
     docs = []
     for r in rows:
@@ -353,9 +356,14 @@ def api_chunk(conn, chunk_id, before, after):
     if not h:
         return {'error': '切块不存在'}
     ctx = search_mod.neighbors(conn, h, before=before, after=after)
+    coach = None
+    if study_coach.enabled():
+        targets = study_coach.citation_targets(conn, h.doc_id, chunk_id, direct_only=True)
+        coach = targets[0] if targets else None
     return {
         'target': h.to_dict(),
         'context': [c.to_dict() for c in ctx],
+        **({'coach': coach} if coach else {}),
     }
 
 
@@ -2070,7 +2078,7 @@ def _page_kp_index(doc_id):
     )
 
 
-def api_page_kps(doc_id, source_ref, page):
+def api_page_kps(doc_id, source_ref, page, chunk_id=0):
     """出处小窗要的一页：课件图有没有 + 归属这一页的知识点有哪些（卡 C-0055）。
 
     入参两条路：`source_ref`（原样给，后端解析页码）或 `page`（已知页号时直接用）。
@@ -2117,6 +2125,12 @@ def api_page_kps(doc_id, source_ref, page):
             "kps": [],
             "n_kps": 0,
         }
+
+    if study_coach.enabled():
+        with _lock, closing(_conn(readonly=True)) as conn:
+            targets = study_coach.citation_targets(conn, doc_id, chunk_id, pages, source_ref)
+        if targets:
+            return {"doc_id": doc_id, "coach_targets": targets}
 
     fig = _slide_info(doc_id, pages) if pages else {"deck": "", "slides": []}
     ok_pages = [s["page"] for s in fig["slides"] if s.get("ok")]
@@ -3679,7 +3693,10 @@ def api_raw_list(conn):
 
     indexed = {}
     for r in conn.execute(
-            'SELECT id, path, content_hash, status, n_chunks, indexed_at,role,extra FROM documents'):
+            'SELECT d.id,d.path,d.content_hash,d.status,d.n_chunks,d.indexed_at,d.role,d.extra,'
+            'EXISTS(SELECT 1 FROM pdf_question_material m WHERE m.doc_id=d.id '
+            'AND m.source_hash=d.content_hash) AS pdf_material_ready FROM documents d '
+            "WHERE d.status <> 'coach_raw' AND d.path NOT LIKE '讲义/%'"):
         indexed[_norm_doc_path(r['path'])] = dict(r)
 
     files = []
@@ -3706,6 +3723,9 @@ def api_raw_list(conn):
             }
             hit = indexed.get(rel)
             folder = db.raw_folder('raw/' + rel)
+            if study_coach.enabled():
+                info['coach_category'] = ('教材' if hit and not folder and hit['role'] == 'textbook'
+                                          else study_coach.source_category(rel))
             if hit:
                 info['doc_id'] = hit['id']
                 info['n_chunks'] = hit['n_chunks']
@@ -3713,7 +3733,7 @@ def api_raw_list(conn):
                     same = db.sha256_file(f) == hit['content_hash']
                 except OSError:
                     same = False
-                info['chapter_upgrade'] = same and not ingest_mod.has_chapter_index(folder, hit)
+                info['chapter_upgrade'] = same and not ingest_mod.has_chapter_index(folder, hit, kind)
                 info['state'] = 'indexed' if same and not info['chapter_upgrade'] else 'changed'
             if kind == 'legacy':
                 # 旧格式的"入库结果"记在转换产物上：把源文件显示成已入库，
@@ -3935,6 +3955,8 @@ def api_upload(handler):
         # C-0110 回填：真值 = _work/rebuilt/dashboard/0081-api_upload.resolve_dir.py
         # （funcs.txt 同条 args=0 vars: want, sub 逐字对上）
         want = (folder_box.get('folder', '') or '').strip()
+        if study_coach.enabled() and want:
+            return study_coach.folder_path(want)
         sub = _safe_filename(want) if want else ''
         if sub in ('.', '..'):
             sub = ''
@@ -3948,7 +3970,62 @@ def api_upload(handler):
     return {"saved": saved, "dir": str(resolve_dir())}
 
 
-def api_import_path(src, sub, recursive, dry_run):
+def api_upload_file(handler, subject, folder, name):
+    """Stream a browser File into a temporary file, then publish it in the selected folder."""
+    import tempfile
+
+    if not name or not folder:
+        raise ValueError("请选择分类文件夹并上传文件。")
+    if folder not in study_coach.RAW_FOLDERS:
+        raise ValueError("请选择看板提供的资料分类。")
+    try:
+        size = int(handler.headers.get("Content-Length", "-1"))
+    except (TypeError, ValueError):
+        size = -1
+    if size < 0:
+        raise ValueError("无法确定上传文件的大小。")
+    clean = _safe_filename(name)
+    with _lock:
+        if subject != subjects_mod.current():
+            return {"error": "学科已切换，请重新拖放文件。", "_code": 409}
+        root = Path(config.RAW_DIR).resolve()
+        target = study_coach.folder_path(folder) if study_coach.enabled() else (root / _safe_filename(folder)).resolve()
+        if not target.is_relative_to(root):
+            raise ValueError("上传目标必须在当前学科的资料目录内。")
+        target.mkdir(parents=True, exist_ok=True)
+    if size > shutil.disk_usage(target).free:
+        raise ValueError("目标磁盘空间不足，无法保存这个文件。")
+    staging = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=target, prefix=".upload-", suffix=".part", delete=False) as output:
+            staging = Path(output.name)
+            remaining = size
+            while remaining:
+                block = handler.rfile.read(min(remaining, 1024 * 1024))
+                if not block:
+                    raise ValueError("上传在文件传完前中断，请重新上传。")
+                output.write(block)
+                remaining -= len(block)
+        with _lock:
+            if subject != subjects_mod.current() or root != Path(config.RAW_DIR).resolve():
+                return {"error": "上传期间学科已切换，文件未保存。", "_code": 409}
+            if not target.resolve().is_relative_to(root):
+                raise ValueError("上传目标必须在当前学科的资料目录内。")
+            dest = target / clean
+            stem, suffix = dest.stem, dest.suffix
+            sequence = 1
+            while os.path.lexists(dest):
+                dest = target / f"{stem}_{sequence}{suffix}"
+                sequence += 1
+            os.replace(staging, dest)
+        return {"saved": [{"name": dest.name, "rel": dest.relative_to(root).as_posix(),
+                           "size": size, "kind": extract.detect_kind(dest), "renamed": dest.name != clean}]}
+    finally:
+        if staging:
+            staging.unlink(missing_ok=True)
+
+
+def api_import_path(src, sub, recursive, dry_run, *, supported_only=False):
     """从本机路径导入文件到 raw/。
 
     这是大文件的正确通道：看板跑在本机，不需要把文件通过 HTTP 传一遍。
@@ -3961,11 +4038,14 @@ def api_import_path(src, sub, recursive, dry_run):
     p = Path(src.strip().strip('"').strip("'"))
     if not p.exists():
         raise ValueError(f'路径不存在: {p}')
+    if supported_only and (p.is_symlink() or getattr(p, "is_junction", lambda: False)()):
+        raise ValueError("请选择本机实际文件或文件夹。")
 
     sub_clean = _safe_filename(sub) if sub else ''
     if sub_clean in ('.', '..'):
         sub_clean = ''
-    dest_dir = Path(config.RAW_DIR) / sub_clean if sub_clean else Path(config.RAW_DIR)
+    dest_dir = (study_coach.folder_path(sub) if study_coach.enabled() and sub else
+                Path(config.RAW_DIR) / sub_clean if sub_clean else Path(config.RAW_DIR))
 
     files = []
     if p.is_file():
@@ -3973,6 +4053,12 @@ def api_import_path(src, sub, recursive, dry_run):
     else:
         it = p.rglob('*') if recursive else p.glob('*')
         files = sorted(f for f in it if f.is_file())
+    if supported_only:
+        parent = p.resolve() if p.is_dir() else p.parent.resolve()
+        files = [f for f in files if f.resolve().is_relative_to(parent) and not f.is_symlink()
+                 and not f.name.startswith((".", "~$")) and extract.detect_kind(f) != "unknown"]
+        if not files:
+            raise ValueError("指定路径没有支持导入的资料。")
 
     planned = []
     total_bytes = 0
@@ -4006,8 +4092,13 @@ def api_import_path(src, sub, recursive, dry_run):
     dest_dir.mkdir(parents=True, exist_ok=True)
     copied, skipped, renamed = 0, 0, 0
     errors = []
+    saved = []
     for f in files:
         try:
+            if supported_only and f.resolve().is_relative_to(dest_dir.resolve()):
+                skipped += 1
+                saved.append(_rel_to_raw(f))
+                continue
             dest = dest_dir / _safe_filename(f.name)
             if dest.exists():
                 stem, suf = dest.stem, dest.suffix
@@ -4024,6 +4115,7 @@ def api_import_path(src, sub, recursive, dry_run):
                 renamed += 1
             shutil.copy2(str(f), str(dest))
             copied += 1
+            saved.append(_rel_to_raw(dest))
         except OSError as e:
             errors.append(f"{f.name}: {e}")
 
@@ -4035,6 +4127,7 @@ def api_import_path(src, sub, recursive, dry_run):
         'skipped': skipped,
         'errors': errors[:20],
         'total_bytes': total_bytes,
+        'saved': saved,
     }
 
 
@@ -6007,13 +6100,17 @@ def api_chat_stream(handler, payload):
         with _lock:
             conn = _conn()
             ev = chat_mod.gather_evidence(conn, query, per_kind=per_kind, doc_ids=doc_ids)
+            coach_refs = {e.chunk_id: study_coach.citation_targets(
+                conn, e.doc_id, e.chunk_id, source_ref=e.source_ref, direct_only=True) for e in ev
+            } if study_coach.enabled() else {}
 
         if not use_figures:
             ev = [e for e in ev if not e.is_figure]
             for i, e in enumerate(ev, 1):
                 e.idx = i
 
-        emit({'type': 'sources', 'evidence': [e.to_dict() for e in ev],
+        emit({'type': 'sources', 'evidence': [dict(e.to_dict(), coach_targets=coach_refs[e.chunk_id])
+                                             if coach_refs.get(e.chunk_id) else e.to_dict() for e in ev],
               'params': {'model': model, 'thinking': thinking,
                          'reasoning_effort': effort if thinking else '',
                          'max_tokens': max_tokens, 'figures': use_figures}})
@@ -6372,6 +6469,10 @@ def _subject_running() -> str:
     路径与连接。跑到一半换库，轻则产物落到别的学科，重则两个学科的数据
     互相污染——这比"切不了"严重得多，所以这里宁可拒绝。
     """
+    if study_console.console.coach_active() and not _console_dashboard.executing_direct:
+        return "自学教练"
+    if study_console.console.background:
+        return study_console.console.background
     if textbook_batch_mod.snapshot().get("active"):
         return "教材章节批量任务"
     try:
@@ -6405,9 +6506,10 @@ def _subject_running() -> str:
         return "知识联系分析"
     if _external_terms_mod().is_running():
         return "外部名词整理"
-
     if question_bank.running():
         return "批量摘取题目"
+    if question_exam_tags.running():
+        return "生成题库考点"
 
     return ""
 
@@ -7057,11 +7159,11 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):  # 静音默认访问日志
         pass
 
-    def _send(self, code: int, body: bytes, ctype: str) -> None:
+    def _send(self, code: int, body: bytes, ctype: str, *, cache_control="no-store") -> None:
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", cache_control)
         self.end_headers()
         self.wfile.write(body)
 
@@ -7109,10 +7211,45 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, png, "image/png")
 
     def do_GET(self):
+        if urlparse(self.path).path.startswith("/api/console/"):
+            return self._console_request("GET")
+        return self._dashboard_get()
+
+    def _dashboard_get(self):
         u = urlparse(self.path)
         qs = {k: v[0] for k, v in parse_qs(u.query).items()}
         path = u.path
         try:
+            if path == "/api/study-coach/page":
+                if not study_coach.enabled() or not study_console.browser_request(self):
+                    return self._json({"error": "原件页仅供本机自学教练查看。"}, 403)
+                with _lock:
+                    if qs.get("subject") != subjects_mod.current():
+                        return self._json({"error": "学科已变化。"}, 409)
+                    raw_dir, log_dir = config.RAW_DIR, config.LOG_DIR
+                preview = qs.get("preview") == "1"
+                try:
+                    image = study_coach.source_pdf_page(qs.get("file"), int(qs.get("page", "0")), qs.get("version"),
+                                                       json.loads(qs["crop"]) if "crop" in qs else None,
+                                                       preview=preview, raw_dir=raw_dir, log_dir=log_dir)
+                except (ValueError, OSError, RuntimeError) as exc:
+                    return self._json({"error": str(exc)}, 404)
+                if qs.get("subject") != subjects_mod.current():
+                    return self._json({"error": "学科已变化。"}, 409)
+                return self._send(200, image, "image/webp" if preview else "image/png",
+                                  cache_control="private, max-age=86400")
+            if path in ("/api/study-coach/options", "/api/study-coach/library"):
+                if not study_coach.enabled():
+                    return self._json({"enabled": False, "outputs": []})
+                with _lock, closing(_conn(readonly=True)) as conn:
+                    result = (study_coach.options(conn) if path.endswith("/options")
+                              else study_coach.library(conn, qs.get("chapter", ""),
+                                                       document_id=_int_arg(qs.get("doc_id"), 0), reader=True,
+                                                       lecture_only=qs.get("kind") == "lecture"))
+                    return self._json({"enabled": True, **result})
+            if path == "/api/study-coach/terms":
+                with _lock, closing(_conn(readonly=True)) as conn:
+                    return self._json(study_coach.terms_library(conn, qs.get("chapter", "")))
             if path in ("/", "/index.html"):
                 self._send(200, INDEX_HTML.encode("utf-8"),
                            "text/html; charset=utf-8")
@@ -7130,7 +7267,19 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, file.read_bytes(), mime)
 
             # ---------------- 进度 / 分享 ----------------
-            if path in ("/api/question-bank", "/api/question-bank/progress"):
+            if path == "/api/question-bank/crop":
+                from core import pdf_fidelity
+                with _lock:
+                    if qs.get("subject") != subjects_mod.current():
+                        return self._json({"error": "学科已切换，请重新打开题库"}, 409)
+                    try:
+                        with closing(_conn(readonly=True)) as bank_conn:
+                            image = pdf_fidelity.crop_for_question(bank_conn, qs.get("id", ""), qs.get("sha", ""))
+                    except (ValueError, OSError, sqlite3.Error):
+                        image = None
+                return (self._send(200,image,"image/png") if image else
+                        self._json({"error":"原图不在本机，请核对原文件或分享包"},404))
+            if path in ("/api/question-bank", "/api/question-bank/progress", "/api/question-bank/tags/status"):
                 with _lock:
                     subject = subjects_mod.current()
                     if qs.get("subject") and qs["subject"] != subject:
@@ -7140,8 +7289,15 @@ class Handler(BaseHTTPRequestHandler):
                     chapter = qs.get("chapter")
                     try:
                         with closing(_conn(readonly=True)) as bank_conn:
-                            return self._json(question_bank.view(bank_conn, "" if chapter == "unassigned" else chapter,
-                                                                 _int_arg(qs.get("offset"), 0)))
+                            if path.endswith("/tags/status"):
+                                return self._json(question_exam_tags.status(bank_conn, qs.get("id")))
+                            tags = json.loads(qs.get("tags") or "[]")
+                            if not isinstance(tags, list) or len(tags) > 80 or not all(isinstance(tag, str) for tag in tags):
+                                raise ValueError("考点筛选无效")
+                            source_id = int(qs["source_id"]) if qs.get("source_id") else None
+                            return self._json({"coach_mode": study_coach.enabled(), **question_bank.view(bank_conn, "" if chapter == "unassigned" else chapter,
+                                                                 _int_arg(qs.get("offset"), 0), set(tags),
+                                                                 source_id=source_id, question_type=qs.get("question_type"))})
                     except (ValueError, OSError, sqlite3.Error) as exc:
                         return self._json({"error": str(exc)}, 400)
             if path == "/api/ingest/progress":
@@ -7225,6 +7381,7 @@ class Handler(BaseHTTPRequestHandler):
                     _int_arg(qs.get("doc_id"), 0),
                     qs.get("source_ref", ""),
                     _int_arg(qs.get("page"), 0),
+                    _int_arg(qs.get("chunk_id"), 0),
                 ))
 
             # ---------------- 设置 ----------------
@@ -7241,6 +7398,14 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     if path == "/api/stats":
                         return self._json(api_stats(conn))
+                    if path == "/api/timetable":
+                        try:
+                            return self._json(timetable.lessons(qs.get("weekday"), qs.get("after_id"),
+                                term=qs.get("term"), week=qs.get("week"), paged=qs.get("paged") == "1"))
+                        except ValueError as exc:
+                            return self._json({"error": str(exc)}, 400)
+                    if path == "/api/timetable/imports":
+                        return self._json(timetable.pending_imports())
                     if path == "/api/docs":
                         return self._json(api_docs(conn))
                     if path == "/api/doc":
@@ -7334,7 +7499,15 @@ class Handler(BaseHTTPRequestHandler):
                     if path == "/api/kp-build/options":
                         return self._json(api_kp_build_options(conn))
                     if path == "/api/kp-build/batch/options":
-                        return self._json(api_kp_build_batch_options(conn))
+                        result = api_kp_build_batch_options(conn)
+                        if qs.get("doc_id") or qs.get("q"):
+                            doc_id = _int_arg(qs.get("doc_id"), 0)
+                            keyword = str(qs.get("q") or "").strip().casefold()
+                            selected = [row for row in result["documents"]
+                                        if (not doc_id or row["doc_id"] == doc_id)
+                                        and keyword in str(row.get("title") or "").casefold()]
+                            return self._json({"documents": selected, "n": len(selected)})
+                        return self._json(result)
                     if path == "/api/mindmap/kp":
                         return self._json(api_mindmap_kp(
                             _int_arg(qs.get("doc_id"), 0), qs.get("kp_id", "")))
@@ -7346,7 +7519,8 @@ class Handler(BaseHTTPRequestHandler):
                         return self._json(api_summary_kp(
                             _int_arg(qs.get("doc_id"), 0), qs.get("kp_id", ""), conn))
                     if path == "/api/raw":
-                        return self._json(api_raw_list(conn))
+                        return self._json({"coach_mode": study_coach.enabled(),
+                                           "exam_folders": study_coach.EXAM_FOLDERS, **api_raw_list(conn)})
                     if path == "/api/chat/status":
                         return self._json(api_chat_status())
                     # 卡 C-0071：首次运行体检（空库 / 无密钥）——首屏引导横幅用它。
@@ -7396,15 +7570,41 @@ class Handler(BaseHTTPRequestHandler):
 
     def _do_post(self):
             u = urlparse(self.path)
+            if u.path.startswith("/api/console/"):
+                return self._console_request("POST")
+            if u.path.startswith("/api/timetable/") and not study_console.browser_request(self, post=True):
+                return self._json({"error": "请从本机看板修改课程表。"}, 403)
+            if u.path == "/api/timetable/prepare":
+                try:
+                    length = int(self.headers.get("Content-Length", 0))
+                    if not 0 < length <= 32 * 1024 * 1024:
+                        return self._json({"error": "课表文件为空或太大。"}, 413)
+                    result = school_timetable.prepare(json.loads(self.rfile.read(length)))
+                except (ValueError, sqlite3.Error) as exc:
+                    return self._json({"error": str(exc)}, 400)
+                return self._json(result)
             ctype = self.headers.get("Content-Type", "")
 
-            # 上传：走 multipart，单独处理
+            # 资料页上传单个文件，其他入口仍可提交 multipart 表单。
             if u.path == "/api/upload":
+                query = parse_qs(u.query)
+                if ctype.split(";", 1)[0].strip().lower() == "application/octet-stream":
+                    try:
+                        result = api_upload_file(
+                            self, query.get("subject", [""])[0], query.get("folder", [""])[0], query.get("file", [""])[0])
+                    except ValueError as exc:
+                        return self._json({"error": str(exc)}, 400)
+                    return self._json_auto(result)
                 with _lock:
+                    subject = query.get("subject", [""])[0]
+                    if subject and subject != subjects_mod.current():
+                        return self._json({"error": "上传期间学科已切换。"}, 409)
                     return self._json(api_upload(self))
 
             # 独立的外部名词资料导入：文件只暂存于知识点日志目录，完成后由 worker 清理。
             if u.path == "/api/terms/external/import":
+                if study_coach.enabled():
+                    return self._json({"error": "请在操作台请求整理课件重点名词。"}, 400)
                 with _lock:
                     upload_db = Path(config.DB_PATH)
                     run_dir = (Path(config.LOG_DIR) / "knowledge" / "_external_terms_uploads"
@@ -7444,6 +7644,34 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 return self._json({"error": "请求体不是合法 JSON: " + str(e)}, 400)
 
+            return self._dispatch_post(u, payload)
+
+    def _dispatch_post(self, u, payload):
+            if u.path == "/api/timetable/import":
+                if not isinstance(payload, dict):
+                    return self._json({"error": "课表导入参数必须为对象。"}, 400)
+                try:
+                    return self._json(timetable.commit_import(payload.get("import_id")))
+                except (ValueError, sqlite3.Error) as exc:
+                    return self._json({"error": str(exc)}, 400)
+            if u.path in ("/api/timetable/save", "/api/timetable/delete"):
+                if not isinstance(payload, dict):
+                    return self._json({"error": "课程参数必须是对象。"}, 400)
+                try:
+                    return self._json(timetable.change(payload, u.path.rsplit("/", 1)[-1]))
+                except ValueError as exc:
+                    return self._json({"error": str(exc)}, 400)
+            if study_coach.enabled():
+                direct = _console_dashboard.executing_direct
+                if u.path in ("/api/ingest", "/api/ingest/batch", "/api/ingest/batch/retry") and not direct:
+                    return self._json({"error": "课件和考试资料留在原件目录。教材请使用按章入库。"}, 400)
+                if u.path in ("/api/kp-build", "/api/kp-build/batch", "/api/question-bank/start"):
+                    return self._json({"error": "请使用操作台的「自学教练」，选择教材章节和原件。"}, 400)
+                if u.path in ("/api/question-bank/tags/start", "/api/question-bank/tags/resume", "/api/terms/filter-textbook"):
+                    return self._json({"error": "请使用自学教练的考点研判或名词解释。"}, 400)
+                if u.path == "/api/ingest/textbook" and not direct and any(
+                        study_coach.source_category(p) != "教材" for p in (payload.get("paths") or [])):
+                    return self._json({"error": "只对教材运行章节入库。"}, 400)
             # 验收扩展点（卡 C-0084）：默认空表，生产路径不受影响
             if TEST_HOOKS:
                 hook = TEST_HOOKS.get(u.path)
@@ -7470,16 +7698,47 @@ class Handler(BaseHTTPRequestHandler):
             if u.path == "/api/settings/prompt":
                 return self._json_auto(api_settings_prompt_save(payload))
 
-            if u.path in ("/api/question-bank/start", "/api/question-bank/assign"):
+            if u.path.startswith("/api/question-bank/tags/"):
+                with _lock:
+                    subject = subjects_mod.current()
+                    if payload.get("subject") != subject:
+                        return self._json({"error": "学科已切换，请重新打开题库"}, 409)
+                    action = u.path.rsplit("/", 1)[-1]
+                    try:
+                        with closing(_conn(readonly=action == "estimate")) as bank_conn:
+                            if action == "estimate":
+                                return self._json(question_exam_tags.estimate(bank_conn, payload))
+                            if action == "edit":
+                                return self._json(question_exam_tags.edit(bank_conn, payload))
+                            if action == "pause":
+                                return self._json(question_exam_tags.pause(bank_conn, payload.get("job_id")))
+                            if action in ("start", "resume"):
+                                busy = _subject_running()
+                                if busy:
+                                    raise ValueError("正在处理" + busy + "，请稍后再生成")
+                                if action == "start":
+                                    return self._json(question_exam_tags.start(bank_conn, subject, payload))
+                                return self._json(question_exam_tags.resume(bank_conn, payload.get("job_id"), subject))
+                            return self._json({"error": "未知的考点操作"}, 404)
+                    except (ValueError, TypeError, OSError, sqlite3.Error) as exc:
+                        return self._json({"error": str(exc)}, 400)
+
+            if u.path in ("/api/question-bank/start", "/api/question-bank/assign", "/api/question-bank/clear"):
                 with _lock:
                     subject = subjects_mod.current()
                     if payload.get("subject") != subject:
                         return self._json({"error": "学科已切换，请重新打开题库"}, 409)
                     try:
-                        with closing(_conn()) as bank_conn:
+                        clear = u.path.endswith("/clear")
+                        preview = clear and payload.get("dry_run") is True
+                        with closing(_conn(readonly=preview)) as bank_conn:
                             if u.path.endswith("/assign"):
                                 return self._json(question_bank.assign(bank_conn, payload.get("id"), payload.get("chapter")))
                             busy = _subject_running()
+                            if clear:
+                                if busy and not preview:
+                                    return self._json({"error": "正在处理" + busy + "，结束后才能清除数据"}, 409)
+                                return self._json(question_bank.clear_data(bank_conn, subject, payload))
                             if busy:
                                 raise ValueError("正在处理" + busy + "，请稍后再摘题")
                             return self._json(question_bank.start(bank_conn, subject, payload))
@@ -7540,6 +7799,9 @@ class Handler(BaseHTTPRequestHandler):
                 if payload.get("confirmed") is not True:
                     return self._json_auto({"ok": False, "error": "请先确认本次模型调用"})
                 with _lock:
+                    error = _deletion_subject_error(payload)
+                    if error:
+                        return self._json_auto(error)
                     busy = _subject_running()
                     if busy:
                         return self._json_auto({"ok": False, "error": "正在进行" + busy + "，请等任务结束后再分析"})
@@ -7639,6 +7901,10 @@ class Handler(BaseHTTPRequestHandler):
                     conn.close()
 
             # ---------------- 批量入库 ----------------
+            if u.path == "/api/ingest/convert-office":
+                if not _console_dashboard.executing_direct:
+                    return self._json({"error": "请在操作台指定要转换的资料。"}, 403)
+                return self._json(study_coach.convert_originals(payload["files"]))
             if u.path == "/api/ingest/batch/plan":
                 with _lock:
                     # 只读探测：库已建好就不抢写锁（卡 C-0041）
@@ -7697,12 +7963,17 @@ class Handler(BaseHTTPRequestHandler):
             # ---------------- 按路径导入 ----------------
             if u.path == "/api/import":
                 with _lock:
-                    return self._json(api_import_path(
+                    direct = _console_dashboard.executing_direct
+                    result = api_import_path(
                         payload.get("src", ""),
                         payload.get("sub", "") or "",
-                        bool(payload.get("recursive", True)),
+                        bool(payload.get("recursive", not direct)),
                         bool(payload.get("dry_run")),
-                    ))
+                        supported_only=direct,
+                    )
+                    if direct:
+                        result = {key: value for key, value in result.items() if key not in ("source", "dest")}
+                    return self._json(result)
 
             # ---------------- 分享包（卡 C-0080） ----------------
             if u.path == "/api/share/estimate":
@@ -7844,6 +8115,109 @@ class Handler(BaseHTTPRequestHandler):
             # （卡 C-0108：`core/study.py::enroll_deck` / `deck_mark` 按字节码真值补回）。
             self._json({"error": "未知路径"}, 404)
 
+    def _console_request(self, method):
+        route = urlparse(self.path)
+        name = route.path.removeprefix("/api/console/")
+        is_mcp = name == "mcp"
+        is_worker = name == "worker"
+        if not study_console.browser_request(self, post=method == "POST"):
+            return self._json({"error": "操作台仅接受本机看板请求。"}, 403)
+        console = study_console.console
+        if is_mcp or is_worker:
+            if method != "POST":
+                return self._send(405, b"", "application/json")
+            token = self.headers.get("Authorization", "").removeprefix("Bearer ")
+            if not console.accepts_mcp(token):
+                return self._json({"error": "无有效操作台会话"}, 401)
+        try:
+            if method == "POST":
+                length = int(self.headers.get("Content-Length", 0))
+                # A validated MCP batch can carry multiple full Markdown sections.
+                limit = (8 * 1024 * 1024 if name in ("start", "answer")
+                         else 3 * 1024 * 1024 if is_mcp else 65_536)
+                if length > limit:
+                    message = ("这条消息超过 8 MB，未发送。可以分段发送或把原文作为资料添加。"
+                               if name in ("start", "answer") else "本批提交过大，请分批提交。")
+                    return self._json({"error": message}, 413)
+                if length <= 0:
+                    return self._json({"error": "操作台请求为空。"}, 400)
+                data = json.loads(self.rfile.read(length))
+                if not isinstance(data, dict):
+                    return self._json({"error": "请求需要是 JSON 对象。"}, 400)
+            else:
+                data = {k: v[0] for k, v in parse_qs(route.query).items()}
+            if is_worker:
+                return self._json(console.worker(token, data))
+            if is_mcp:
+                code, result = console.mcp(token, data, _console_dashboard.invoke,
+                                           _console_dashboard.tasks, _console_dashboard.prepare,
+                                           _console_dashboard.execute_now)
+                if result is None:
+                    return self._send(code, b"", "application/json")
+                return self._json(result, code)
+            subject = data.get("subject")
+            _console_dashboard.same_subject(subject)
+            if method == "GET":
+                if name == "state":
+                    return self._json(console.state(subject, data.get("thread"), data.get("since")))
+                if name == "tasks":
+                    return self._json(_console_dashboard.tasks(subject))
+            else:
+                if name == "start":
+                    address = f"http://127.0.0.1:{self.server.server_port}/api/console/mcp"
+                    if not study_coach.enabled():
+                        return self._json(console.start(subject, data, address))
+
+                    def save_study(task):
+                        with _lock, closing(_conn()) as conn:
+                            _console_dashboard.same_subject(subject)
+                            return task.commit(conn)
+
+                    def queue_textbook(files, report):
+                        _console_dashboard.same_subject(subject)
+                        if console.background or not _INGEST_LOCK.acquire(blocking=False):
+                            raise ValueError("已有教材正在入库。")
+                        console.background = "教材分章入库"
+
+                        def ingest():
+                            try:
+                                config.activate("ingest")
+                                result = api_ingest_textbook(paths=files, force=True)
+                                if not result.get("error") and not result.get("chapters"):
+                                    report("教材已读取，未识别到可用章节。可检查目录或更换教材版本后重试。")
+                                report(result.get("error") or result.get("summary") or "教材分章入库任务已结束。")
+                            except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+                                report(f"教材入库失败：{exc}")
+                            finally:
+                                _INGEST_LOCK.release()
+                                console.background = ""
+
+                        try:
+                            threading.Thread(target=ingest, daemon=True, name="study-textbook").start()
+                        except RuntimeError:
+                            _INGEST_LOCK.release()
+                            console.background = ""
+                            raise
+
+                    attachments = data.get("attachments", [])
+                    if not isinstance(attachments, list) or len(attachments) > 15 or not all(isinstance(p,str) and len(p) <= 450 for p in attachments):
+                        raise ValueError("教材附件列表无效。")
+                    with _lock:
+                        _console_dashboard.same_subject(subject)
+                        versions = _console_dashboard.document_versions(data.get("prompt"))
+                        return self._json(console.start(subject, data, address, save_coach=save_study,
+                                                        ingest_textbook=queue_textbook, document_versions=versions))
+                if name == "stop":
+                    return self._json(console.stop(subject, data.get("thread")))
+                if name == "answer":
+                    return self._json(console.reply_to_question(subject, data))
+                if name == "decision":
+                    result = console.decide(subject, data, _console_dashboard.execute)
+                    return self._json({**result, "subject": subjects_mod.current()})
+            return self._json({"error": "未知的操作台入口。"}, 404)
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            return self._json({"error": study_console.catalog.redact(str(exc))[:500]}, 400)
+
 
 def main():
     import argparse
@@ -7853,6 +8227,9 @@ def main():
     ap.add_argument('--host', default='127.0.0.1')
     ap.add_argument('--no-open', action='store_true', help='不要自动打开浏览器')
     args = ap.parse_args()
+
+    if args.host in ('127.0.0.1', 'localhost', '::1'):
+        os.environ.setdefault('STUDY_COACH_MODE', '1')
 
     subj = subjects_mod.restore()
     config.ensure_dirs()

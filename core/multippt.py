@@ -46,7 +46,10 @@ r"""一页拼了多张幻灯片的 PDF：检测 + 切分。
 """
 from __future__ import annotations
 
+import os
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Lock
 
 from . import config
 
@@ -73,6 +76,7 @@ MULTI_PAGE_RATIO = 0.6
 
 
 DETECT_DPI = 100
+_SPLIT_LOCK = Lock()
 
 
 def _runs(mask) -> list[tuple[int, int]]:
@@ -235,3 +239,32 @@ def needs_split(path: Path) -> bool:
     except Exception:  # noqa: BLE001
         # 检测只是增强：出任何问题都当作"普通 PDF"，走原管线。
         return False
+
+
+def prepare(path: Path, *, on_split=None):
+    """Prepare one slide per page while keeping the source and page map."""
+    from pymupdf import open as open_pdf
+
+    path = Path(path)
+    if path.suffix.lower() != ".pdf" or path.stem.endswith("_slides") or not needs_split(path):
+        return path, None
+    target = path.with_name(path.stem + "_slides.pdf")
+    mapping = target.with_suffix(".pages.tsv")
+    with _SPLIT_LOCK:
+        if target.is_symlink():
+            raise ValueError("拆页 PDF 不能使用符号链接。")
+        if target.is_file():
+            with open_pdf(target) as cached:
+                return target, {"slides": len(cached), "status": "reused"}
+        if mapping.is_symlink():
+            raise ValueError("拆页映射不能使用符号链接。")
+        if on_split:
+            on_split()
+        with TemporaryDirectory(prefix=".slide-split-", dir=path.parent) as work:
+            staged = Path(work) / target.name
+            result = split(path, staged)
+            if not result.get("ok"):
+                raise ValueError(result.get("reason") or "PDF 拆页未完成。")
+            os.replace(staged.with_suffix(".pages.tsv"), mapping)
+            os.replace(staged, target)
+        return target, {"slides": result["slides"], "status": "split"}

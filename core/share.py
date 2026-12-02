@@ -753,6 +753,20 @@ def export_doc(doc_id: int, out_path: Path | str | None = None, *,
                 *share_content.inventory(conn, doc, log_dir, invalid), children)
             if invalid:
                 warnings.append("以下子文件的来源已失效，请整理新版后再导出：" + "、".join(invalid))
+            from . import pdf_fidelity
+            missing_crops = 0
+            for record in records:
+                item = record.get("payload")
+                if isinstance(item, dict) and (item.get("fidelity") or item.get("visuals") or item.get("answer_visuals")):
+                    crops = pdf_fidelity.portable_assets(item)
+                    if crops:
+                        item["portable_pdf_crops"] = crops
+                    missing = set(pdf_fidelity.iter_assets(item)) - set(crops)
+                    if missing:
+                        item["pdf_crop_count_missing"] = len(missing)
+                        missing_crops += len(missing)
+            if missing_crops:
+                warnings.append(f"{missing_crops} 个题目原图裁片不可用或超过包限制，已保留原页出处。")
         except (ValueError, OSError) as error:
             raise ShareError(str(error)) from error
 

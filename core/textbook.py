@@ -691,6 +691,8 @@ def _detect_chapters_on(blocks: list[Block], *,
         return res
 
     toc, _toc_blocks = _parse_toc(blocks)
+    page_extent = max((block.page or 0 for block in blocks), default=0)
+    front_matter_limit = 0 if 0 < page_extent <= _FRONT_MATTER_MAX_PAGE else _FRONT_MATTER_MAX_PAGE
 
     # ---- 扫章首页：章号必须严格递增 ----
     # 严格递增是关键。"首次出现"不够：doc#91 的目录页（p.8~13）里
@@ -725,7 +727,7 @@ def _detect_chapters_on(blocks: list[Block], *,
             # 前置页（封面/版权/编委/目录）里认出的第 2 章及以后：只有章名
             # 与目录**逐字相同**才留。教材正文不可能从第 3 页就开始，
             # 这是最稳的一条硬约束（doc#91 的编委页正是这样被挡掉的）。
-            if page and page <= _FRONT_MATTER_MAX_PAGE and num > 1:
+            if page and page <= front_matter_limit and num > 1:
                 if _norm_name(nm) != _norm_name(toc.get(num, "")):
                     continue
             found.append((bi, i, num, nm))
@@ -956,7 +958,8 @@ def _trim_to_own_chapter(blocks_: list[Block], ch: Chapter,
 
 
 def cut_by_chapter(blocks: list[Block], chapters: Chapters,
-                   doc_meta: dict | None = None) -> list[Chunk]:
+                   doc_meta: dict | None = None,
+                   *, source_chapters: dict[tuple[int, int], int] | None = None) -> list[Chunk]:
     """按章切块。**硬保证：没有任何一个切块跨章。**
 
     章内沿用既有参数（目标 700 / 上限 1100 / 重叠 120 / 短块下限 80，
@@ -964,8 +967,8 @@ def cut_by_chapter(blocks: list[Block], chapters: Chapters,
     每个 `_Packer` 只看得到一章的块，长度逻辑与课件**完全同一套代码**，
     没有任何重新实现。
 
-    `heading_path` 形如「书名 > 第X章 章名」，与课件现有
-    「课件名 > 小节」形态对齐。
+    `heading_path` 固定为「书名 > 第X章 章名」。原文小节标题仍保留在正文，
+    不参与章级归属。保真 OCR 调用方可同时获取原始版面块的章节归属。
 
     非正文（`Chapter.number == 0`）也会被切块（内容不能丢），但
     `heading_path` 只有书名一级，不会被误当成某一章。
@@ -979,6 +982,9 @@ def cut_by_chapter(blocks: list[Block], chapters: Chapters,
     for ch, group in groups:
         if not group:
             continue
+        if source_chapters is not None:
+            for block in group:
+                source_chapters[block.page, block.para] = ch.number
         feed: list[Block] = []
         if not ch.is_front_matter:
             # 章标题当**根** heading 块（level=1），不带书名那一级。
@@ -994,17 +1000,21 @@ def cut_by_chapter(blocks: list[Block], chapters: Chapters,
         if not ch.is_front_matter:
             group = _trim_to_own_chapter(group, ch, chapters.body)
         feed.extend(_strip_source_overlap(group))
+        path = title if ch.is_front_matter else f"{title} > {ch.title}"
         for c in _chunk.chunk_blocks(feed, meta):
+            c.heading_path = path
             out.append(c)
-    # 拼上面包屑的书名一级：全部块统一加前缀，非正文块（`heading_path`
-    # 为空）就直接是书名——它们本来就不属于任何一章。
-    for c in out:
-        c.heading_path = (f"{title} > {c.heading_path}"
-                          if (c.heading_path or "").strip() else title)
     # 重排 ord：`_Packer` 每章从 0 数，拼起来会重复
     for i, c in enumerate(out):
         c.ord = i
     return out
+
+
+def indexed_chapter_number(path: str) -> int:
+    """Read the chapter segment of an indexed textbook breadcrumb."""
+    root, separator, rest = path.partition(" > ")
+    match = _CHAPTER_LINE.fullmatch(rest.split(" > ", 1)[0]) if separator else None
+    return _cn_to_int(match[1]) if match else 0
 
 
 def _chapter_starts(blocks: list[Block], chapters: Chapters

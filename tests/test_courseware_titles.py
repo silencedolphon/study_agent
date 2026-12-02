@@ -16,13 +16,13 @@ class CoursewareTitlesTest(unittest.TestCase):
     def setUp(self):
         self.conn = sqlite3.connect(':memory:')
         self.conn.row_factory = sqlite3.Row
-        self.conn.execute('CREATE TABLE documents (id INTEGER PRIMARY KEY, path TEXT, title TEXT, kind TEXT, extra TEXT, n_chunks INTEGER, status TEXT)')
+        self.conn.execute('CREATE TABLE documents (id INTEGER PRIMARY KEY, path TEXT, title TEXT, kind TEXT, extra TEXT, n_chunks INTEGER, status TEXT, content_hash TEXT)')
 
     def tearDown(self):
         self.conn.close()
 
     def add(self, did, path, title, kind='pdf', metadata=None):
-        self.conn.execute('INSERT INTO documents VALUES (?, ?, ?, ?, ?, 0, ?)',
+        self.conn.execute('INSERT INTO documents (id,path,title,kind,extra,n_chunks,status) VALUES (?, ?, ?, ?, ?, 0, ?)',
                           (did, path, title, kind, json.dumps(metadata or {}, ensure_ascii=False), 'ok'))
 
     def test_distinct_files_use_own_names_despite_common_embedded_title(self):
@@ -68,7 +68,8 @@ class CoursewareTitlesTest(unittest.TestCase):
                     captured = {}
                     def split_file(src, dst):
                         shutil.copyfile(src, dst)
-                        return {'slides': 1}
+                        dst.with_suffix('.pages.tsv').write_text("新页号\t原PDF页\t原页内第几格\n1\t1\t1", encoding="utf-8")
+                        return {'ok': True, 'slides': 1}
                     def capture_title(conn_arg, rel, path, kind, title, digest):
                         captured.update(path=path, title=title)
                         raise StopAfterTitle()
@@ -162,7 +163,7 @@ class CoursewareTitlesTest(unittest.TestCase):
             idx['meta']['deck'] = '用户手动设置的标题'
             self.assertEqual(dashboard.api_summary_kp(6, 'KP-N03-1', self.conn)['path'][0], root)
         with patch.object(dashboard, '_artifact_load', return_value={}), \
-             patch.object(dashboard, '_terms_payload', return_value={}):
+             patch.object(dashboard, '_terms_own_file', return_value=([], {})):
             self.assertEqual(dashboard.api_terms(self.conn, 6)['title'], '第11章 多剂量给药')
 
     def test_regeneration_uses_repaired_title_without_changing_the_database(self):

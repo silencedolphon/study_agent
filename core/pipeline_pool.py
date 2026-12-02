@@ -313,7 +313,9 @@ def plan_files(paths: list[str], *, force: bool = False,
     indexed: dict[str, dict] = {}
     try:
         for r in conn.execute(
-                "SELECT path, size_bytes, content_hash, n_chunks,role,extra FROM documents"):
+                "SELECT d.path,d.size_bytes,d.content_hash,d.n_chunks,d.role,d.extra,"
+                "EXISTS(SELECT 1 FROM pdf_question_material m WHERE m.doc_id=d.id "
+                "AND m.source_hash=d.content_hash) AS pdf_material_ready FROM documents d"):
             indexed[_norm_rel(r["path"])] = dict(r)
     finally:
         if own:
@@ -338,7 +340,7 @@ def plan_files(paths: list[str], *, force: bool = False,
         hit = indexed.get(_norm_rel(rel))
         will_skip = bool(hit and not force
                          and hit.get("size_bytes") == st.st_size
-                         and ingest_mod.has_chapter_index(folder, hit)
+                         and ingest_mod.has_chapter_index(folder, hit, kind)
                          and int(hit.get("n_chunks") or 0) > 0)
         legacy_note = ""
         if kind == "legacy":

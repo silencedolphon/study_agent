@@ -5,6 +5,10 @@ async function viewReview(){
   if (REV.stage === 'flow' && REV.flowData){ renderReviewFlow(); return; }
   if (REV.stage === 'done'){ REV.stage = ''; }
   await renderReviewHome();
+  if (CURRENT === 'review' && !$('#coach-library')){
+    $('#view').insertAdjacentHTML('afterbegin', coachLibraryCard(true));
+    mountCoachLibrary();
+  }
 }
 
 // ---------------- 遗忘曲线月历（卡 C-0061） ----------------
@@ -201,11 +205,12 @@ function renderDeckDay(){
 }
 
 // 跳到该课件的思维导图：切到知识点页签，并让 mountMindmap 优先打开这一份。
-function openDeckMindmap(docId){
+async function openDeckMindmap(docId){
   if (!docId) return;
   MINDMAP.mode = 'courseware';
   MINDMAP.pendingDoc = docId;
-  go('kps');
+  await go('kps');
+  if ($('#mm-box[data-coach-map]') && COACH_MAP.documentId !== docId) return openDoc(docId);
 }
 
 async function markDeckDone(planId, round){
@@ -267,6 +272,7 @@ async function uiRestorePopup(){
     // 成功后清掉快照（下次切页会从最新 DOM 重新抓）。
     if (p.type === 'mm') await uiRefreshMmPopup(p);
     else if (p.type === 'db') await uiRefreshDbPopup(p);
+    else if (p.type === 'coach') await openCoachReader(p.chapter,p.kind,p.point);
     if (UI_PERSIST.popupSnap) uiClearSnapshot();
   } catch(e){ /* 刷新失败就保留快照，绝不清空已显示内容 */ }
   finally {

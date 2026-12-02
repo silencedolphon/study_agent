@@ -1,0 +1,30 @@
+# Overlay for the pinned official sdk-minimal profile.
+- id: tool-fs
+  disabled: true
+- id: tool-working-directory
+  disabled: true
+- id: persistent-bash
+  disabled: true
+- id: persistent-pwsh
+  disabled: true
+- id: session-log-deepseek
+  config:
+    enabled: false
+- insert:
+    - id: user-questions
+      name: '@deepseek-ai/dsh-user-questions'
+    - id: tool-ask-user
+      name: '@deepseek-ai/dsh-tool-ask-user'
+- insert:
+    - id: study-desk
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: study_desk
+        transport: streamable-http
+        url: !!js process.env.STUDY_CONSOLE_MCP_URL
+        headers:
+          Authorization: !!js "'Bearer ' + process.env.STUDY_CONSOLE_MCP_TOKEN"
+        startupTimeoutMs: 25000
+        # run.mjs loads the local MCP adapter that treats zero as no deadline.
+        toolCallTimeoutMs: 0
+        failOnStartupError: true

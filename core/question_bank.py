@@ -8,10 +8,11 @@ import threading
 import unicodedata
 from collections import Counter, defaultdict
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from . import agent_bridge, chat, db, deck_chapter, ingest, kp_build, question_bank_layout as layout, share_content, textbook
+from . import pdf_fidelity, question_bank_media, question_bank_repair, question_bank_stages
 from .pipeline_runtime import context
 from .pipeline_runtime.state import RemoteUnknownError
 
@@ -51,6 +52,25 @@ _PRIORITY = {key: i for i, key in enumerate(_LABELS)}
 _LOCK = threading.RLock()
 _STATE = {"active": False, "subject": "", "files": [], "status": "idle"}
 _UNASSIGNED = "待归章"
+_QUESTION_TYPES = {
+    "choice": "选择题", "blank": "填空题", "definition": "名词解释",
+    "short": "简答题", "written": "论述题", "calculation": "计算题", "other": "其他题型",
+}
+_TYPE_GROUPS = {
+    "single": "choice", "multiple": "choice", "choice": "choice",
+    "blank": "blank", "definition": "definition", "short": "short",
+    "written": "written", "calculation": "calculation", "judgment": "other", "case": "other",
+}
+
+
+def _question_type(item):
+    original = str(item.get("type") or "").strip()
+    normalized = layout.section(original)[1] if original not in _TYPE_GROUPS else original
+    if normalized in _TYPE_GROUPS:
+        return _TYPE_GROUPS[normalized]
+    if not original and (item.get("options") or item.get("option_pieces")):
+        return "choice"
+    return "other"
 
 
 @dataclass(frozen=True)
@@ -73,8 +93,10 @@ def _norm(value):
 
 def _sources(conn):
     docs = []
-    for row in conn.execute("SELECT id,title,path,abs_path,role,corpus,content_hash,n_chunks FROM documents "
-                            "WHERE n_chunks>0 AND status IN ('ok','partial')"):
+    for row in conn.execute("SELECT d.id,d.title,d.path,d.abs_path,d.role,d.corpus,d.content_hash,d.n_chunks,"
+                            "EXISTS(SELECT 1 FROM pdf_question_material m WHERE m.doc_id=d.id "
+                            "AND m.source_hash=d.content_hash) AS pdf_material_ready FROM documents d "
+                            "WHERE d.n_chunks>0 AND d.status IN ('ok','partial')"):
         doc = dict(row)
         folder = db.raw_folder(doc["path"])
         if not folder and doc["abs_path"]:
@@ -134,6 +156,14 @@ def _catalog(conn, docs, *, log_dir=None):
                 key = f'{book.get("id")}:{link.get("chapter")}'
                 if key in chapters and book.get("path") == link.get("book_path"):
                     defaults[doc["id"]] = key
+    if share_content.has_table(conn, "question_bank_items"):
+        own_ids = {doc["id"]: doc for doc in docs}
+        for row in conn.execute("""SELECT DISTINCT q.doc_id,q.chapter,json_extract(q.payload,'$.chapter_label') label
+            FROM question_bank_items q JOIN documents d ON d.id=q.doc_id AND q.source_hash=d.content_hash
+            WHERE q.chapter<>'' AND json_extract(q.payload,'$.fidelity') IS NOT NULL"""):
+            if row["chapter"] not in chapters and row["doc_id"] in own_ids and row["label"]:
+                chapters[row["chapter"]] = {"key":row["chapter"], "label":row["label"],
+                                            "source":own_ids[row["doc_id"]]["title"]}
     return chapters, mapping, defaults
 
 
@@ -254,11 +284,15 @@ def _validate_answers(raw, part):
     return answers, len(entries) - len(answers)
 
 
-def _request(ctx, prompt, args):
+def _request(ctx, prompt, args, *, images=()):
+    user = _json(args)
+    if images:
+        user = [{"type":"text","text":user}, *images]
     with agent_bridge.pipeline_scope(ctx.pipeline):
         response = chat.chat_once([{"role": "system", "content": prompt},
-                                  {"role": "user", "content": _json(args)}],
-                                  model=ctx.model, api_base=ctx.api_base, thinking=ctx.thinking, run_context=ctx,
+                                  {"role": "user", "content": user}],
+                                  model=ctx.model, api_base=ctx.api_base, thinking=ctx.thinking,
+                                  reasoning_effort=ctx.reasoning_effort, run_context=ctx,
                                   timeout=180, response_format={"type": "json_object"})
     if response.get("finish_reason") == "length":
         return None
@@ -402,7 +436,7 @@ def _extract_chapter(conn, ctx, doc, parts, chapters, mapping, default, state):
     return list(items.values()), answers, warnings, blocked
 
 
-def _save_chapter(conn, doc, candidates, answers):
+def _save_chapter(conn, doc, candidates, answers, *, preserve_answer=True):
     with conn:
         conn.execute("BEGIN IMMEDIATE")
         fresh = conn.execute("SELECT content_hash FROM documents WHERE id=?", (doc["id"],)).fetchone()
@@ -421,7 +455,9 @@ def _save_chapter(conn, doc, candidates, answers):
         # Any prior same-document candidate that could make a match ambiguous also participates.
         layout.link_answers(list(items.values()), answers, [p for k, p in prior.items() if k not in items])
         for ident, item in items.items():
-            if not item["answer"] and prior.get(ident, {}).get("answer"):
+            if prior.get(ident, {}).get("fidelity"):
+                continue
+            if preserve_answer and not item["answer"] and prior.get(ident, {}).get("answer"):
                 item.update(answer=prior[ident]["answer"], answer_refs=prior[ident].get("answer_refs", []))
             item["source_tag"] = share_content.source_tag(doc)
             if prior.get(ident, {}).get("share_source_id"):
@@ -431,8 +467,18 @@ def _save_chapter(conn, doc, candidates, answers):
                          "source_hash=excluded.source_hash, payload=excluded.payload, chapter=CASE WHEN "
                          "question_bank_items.manual_chapter THEN question_bank_items.chapter ELSE excluded.chapter END",
                          (ident, doc["id"], item["refs"][0]["chunk_id"], doc["content_hash"], item["chapter"], _json(item)))
-    totals = (prior | items).values()
-    return len(totals), sum(bool(item.get("answer")) for item in totals)
+        if preserve_answer:
+            for scope in {item.get("scope") for item in candidates} | {entry.get("scope") for entry in answers}:
+                if scope:
+                    question_bank_repair.repair_document(conn, doc["id"], scope,
+                                                         [entry for entry in answers if entry.get("scope") == scope])
+        alias = question_bank_repair.hidden_clause(conn, "q.id")
+        count, answered = conn.execute(
+            "SELECT COUNT(*), SUM(CASE WHEN COALESCE(json_extract(q.payload,'$.answer'),'')<>'' THEN 1 ELSE 0 END) "
+            f"FROM question_bank_items q WHERE q.doc_id=? AND q.source_hash=? AND {alias}",
+            (doc["id"], doc["content_hash"])).fetchone()
+    return count, answered or 0
+
 
 
 def _scope_label(scope):
@@ -440,7 +486,7 @@ def _scope_label(scope):
     return label.replace(":", " · ") or "未标章节"
 
 
-def _extract_doc(conn, ctx, doc, chapters, mapping, default, state):
+def _extract_doc(conn, ctx, doc, chapters, mapping, default, state, classify=None):
     parts = list(_windows(conn, doc["id"], doc["kind"]))
     questions, answers = defaultdict(list), defaultdict(list)
     for part in parts:
@@ -467,6 +513,21 @@ def _extract_doc(conn, ctx, doc, chapters, mapping, default, state):
             state.update(chapter=label, stage="questions")
         items, entries, issues, blocked = _extract_chapter(conn, ctx, doc, questions[scope] + answers[scope],
                                                             chapters, mapping, default, state)
+        if items and entries:
+            identities = {(*_item_key(item), item["scope"], item["type"], item["number"]) for item in items}
+            prior = [json.loads(r[0]) for r in conn.execute(
+                "SELECT payload FROM question_bank_items WHERE doc_id=? AND source_hash=?",
+                (doc["id"],doc["content_hash"]))]
+            layout.link_answers(items, entries, [item for item in prior if
+                (*_item_key(item), item.get("scope", ""), item.get("type", ""), item.get("number", "")) not in identities])
+        if classify and items:
+            with _LOCK:
+                state.update(stage="classifying")
+            classify(items)
+        try:
+            warnings.extend(question_bank_media.attach(doc, items))
+        except (OSError, ValueError, RuntimeError, ImportError) as exc:
+            warnings.append(f"{label}：无法附上原图表，已保留出处（{type(exc).__name__}）。")
         with _LOCK:
             state.update(stage="matching")
         count, answered = _save_chapter(conn, doc, items, entries)
@@ -496,16 +557,59 @@ def running():
         return _STATE["active"]
 
 
+_EXAM_DATA = ("question_exam_tag_job_item", "question_exam_tag_job", "question_exam_tag_diagnostic",
+              "question_exam_tag_cache", "question_exam_tag_outline", "question_exam_tag")
+_EXTRACTION_DATA = ("question_exam_reference_answer", "question_bank_alias",
+                    "question_bank_cache", "question_bank_items")
+
+
+def clear_data(conn, subject, payload):
+    """Clear derived data in this subject's database as one transaction."""
+    scope = payload.get("scope")
+    if scope not in ("questions", "exam_tags"):
+        raise ValueError("请选择要清除的题库数据")
+    tables = _EXAM_DATA + (_EXTRACTION_DATA if scope == "questions" else ())
+    existing = [table for table in tables if share_content.has_table(conn, table)]
+
+    def counts():
+        return {table: conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                if table in existing else 0 for table in tables}
+
+    if payload.get("dry_run") is True:
+        return {"ok": True, "counts": counts()}
+    if payload.get("confirmed") is not True or not isinstance(payload.get("expected"), dict):
+        raise ValueError("请先查看数量并确认清除")
+
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        current = counts()
+        if current != payload["expected"]:
+            raise ValueError("题库数据已变化，请重新查看数量并确认")
+        for table in existing:
+            if current[table]:
+                conn.execute(f"DELETE FROM {table}")
+        if any(current.values()):
+            db.bump_data_revision(conn)
+    if scope == "questions":
+        with _LOCK:
+            if _STATE["subject"] == subject and not _STATE["active"]:
+                _STATE.update(status="idle", files=[])
+    return {"ok": True, "deleted": current}
+
+
 def start(conn, subject, payload):
     ids = payload.get("doc_ids")
     if payload.get("confirmed") is not True or not isinstance(ids, list) or not ids:
-        raise ValueError("请选择已入库资料并确认 AI 摘题")
+        raise ValueError("请选择已入库资料并确认摘题")
     chosen = {int(i) for i in ids}
     docs = _sources(conn)
     selected = [d for d in docs if d["id"] in chosen]
     if len(selected) != len(chosen):
         raise ValueError("部分资料未入库或已变更，请刷新后重选")
-    ctx = context.make_context("courseware_kp", subject=subject)
+    if any(pdf_fidelity.use_for_doc(doc) and not doc["pdf_material_ready"] for doc in selected):
+        raise ValueError("所选教材或考试 PDF 缺少保真摘题数据。请先到「资料」完成按章入库。")
+    ctx = replace(context.make_context("courseware_kp", subject=subject), pipeline="question_bank",
+                  thinking=True, reasoning_effort="high", max_tokens=0)
     files = [{"id": d["id"], "title": d["title"], "category": d["category"], "status": "queued"} for d in selected]
     with _LOCK:
         if _STATE["active"]:
@@ -517,11 +621,19 @@ def start(conn, subject, payload):
             with closing(db.connect(ctx.db_path, immediate=True)) as worker:
                 worker.executescript(_SCHEMA)
                 chapters, mapping, defaults = _catalog(worker, docs, log_dir=ctx.log_dir)
+                names = question_bank_stages.ChapterNames(docs, selected, chapters, worker)
                 for doc, state in zip(selected, files):
                     with _LOCK:
                         state.update(status="running")
                     try:
-                        warnings = _extract_doc(worker, ctx, doc, chapters, mapping, defaults.get(doc["id"], ""), state)
+                        default = defaults.get(doc["id"], "")
+                        def update(**fields):
+                            with _LOCK:
+                                state.update(fields)
+                        if pdf_fidelity.use_for_doc(doc):
+                            warnings = question_bank_stages.extract_pdf(worker, ctx, doc, chapters, names, default, update)
+                        else:
+                            warnings = question_bank_stages.extract_text(worker, ctx, doc, chapters, mapping, names, default, update)
                         with _LOCK:
                             state.update(status="partial" if warnings else "done", warnings=warnings)
                             if state.get("paused"):
@@ -532,6 +644,14 @@ def start(conn, subject, payload):
                     except Exception as exc:
                         with _LOCK:
                             state.update(status="failed", warnings=[str(exc)[:280]])
+                            if state.get("stage") == "matching" and state.get("stages"):
+                                state["stages"] = {**state["stages"],"matching":"failed"}
+                            if doc["kind"] == "textbook":
+                                for pending in files:
+                                    if pending["status"] == "queued":
+                                        pending["status"] = "waiting"
+                        if doc["kind"] == "textbook":
+                            break
         except Exception as exc:
             with _LOCK:
                 for state in files:
@@ -550,14 +670,10 @@ def start(conn, subject, payload):
     return progress(subject)
 
 
-def view(conn, chapter, offset):
-    docs = _sources(conn)
-    chapters, _, _ = _catalog(conn, docs)
-    grouped, items = [], []
-    if conn.execute("SELECT 1 FROM sqlite_master WHERE name='question_bank_items'").fetchone():
-        # A portable chapter can resolve after the related textbook is imported.
-        cte = """WITH active AS (
-            SELECT q.id,q.rowid AS seq,q.payload,q.doc_id,d.title,d.content_hash,
+def _active_query(conn):
+    alias = question_bank_repair.hidden_clause(conn, "q.id")
+    return f"""WITH active AS (
+            SELECT q.id,q.rowid AS seq,q.payload,q.doc_id,d.title,d.content_hash,d.extra,
                 CASE WHEN q.manual_chapter OR q.chapter <> '' THEN q.chapter
                      ELSE COALESCE((
                          SELECT other.id || ':' || json_extract(q.payload,'$.portable_chapter.chapter')
@@ -566,27 +682,100 @@ def view(conn, chapter, offset):
                          LIMIT 1
                      ), '') END AS chapter
             FROM question_bank_items q JOIN documents d ON d.id=q.doc_id AND d.content_hash=q.source_hash
+            WHERE {alias}
         ) """
-        counts = Counter()
-        for row in conn.execute(cte + "SELECT chapter,count(*) AS n FROM active GROUP BY chapter"):
+
+
+def _visible_rows(conn, chapter, chapters, ident=None, *, source_id=None):
+    if chapter is not None and chapter and chapter not in chapters:
+        raise ValueError("章节已变化，请重新选择")
+    where, params = "", []
+    if chapter is not None:
+        where = "chapter=?" if chapter else "chapter NOT IN (SELECT value FROM json_each(?))"
+        params.append(chapter or _json(list(chapters)))
+    if ident is not None:
+        where = (where + " AND " if where else "") + "id=?"
+        params.append(ident)
+    if source_id is not None:
+        where = (where + " AND " if where else "") + "doc_id=?"
+        params.append(source_id)
+    query = _active_query(conn) + "SELECT * FROM active" + (" WHERE " + where if where else "") + " ORDER BY seq"
+    items = []
+    for row in conn.execute(query, params):
+        item = json.loads(row["payload"])
+        group = row["chapter"] if row["chapter"] in chapters else ""
+        items.append({**item, "id": row["id"], "title": row["title"], "doc_id": row["doc_id"],
+                      "share_item_id": share_content.question_id(row, item),
+                      "chapter": group, "chapter_name": chapters[group]["label"] if group else _UNASSIGNED})
+    return items
+
+
+def exam_items(conn, chapter=None, ident=None):
+    if not share_content.has_table(conn, "question_bank_items"):
+        return []
+    if ident and question_bank_repair.has_aliases(conn):
+        duplicate = conn.execute("SELECT canonical_id FROM question_bank_alias WHERE question_id=?", (ident,)).fetchone()
+        if duplicate:
+            ident = duplicate[0]
+    chapters, _, _ = _catalog(conn, _sources(conn))
+    return _visible_rows(conn, chapter, chapters, ident)
+
+
+def view(conn, chapter, offset, tags=(), *, source_id=None, question_type=None):
+    if source_id is not None and (type(source_id) is not int or source_id <= 0):
+        raise ValueError("请选择有效的资料来源")
+    if question_type not in (None, "auto", *_QUESTION_TYPES):
+        raise ValueError("请选择有效的题型")
+    docs = _sources(conn)
+    chapters, _, _ = _catalog(conn, docs)
+    sources = [{key:doc[key] for key in ("id","title","category")} |
+               {"local_pdf":pdf_fidelity.use_for_doc(doc),
+                "pdf_material_ready":bool(doc["pdf_material_ready"])} for doc in docs]
+    result = {"sources": sources, "browse_sources": [], "groups": [], "chapters": list(chapters.values()), "items": []}
+    if not share_content.has_table(conn, "question_bank_items"):
+        return result
+
+    categories = {doc["id"]: doc["category"] for doc in docs}
+    priorities = {doc["id"]: _PRIORITY[doc["kind"]] for doc in docs}
+    browse_sources, counts = {}, Counter()
+    for row in conn.execute(_active_query(conn) +
+                            "SELECT doc_id,title,extra,chapter,count(*) AS n FROM active GROUP BY doc_id,chapter"):
+        doc_id = row["doc_id"]
+        source = browse_sources.setdefault(doc_id, {"id": doc_id, "title": row["title"], "count": 0,
+                                                    "category": categories.get(doc_id) or share_content.document_extra(dict(row)).get("category") or "资料"})
+        source["count"] += row["n"]
+        if source_id is None or source_id == doc_id:
             key = row["chapter"] if row["chapter"] in chapters else ""
             counts[key] += row["n"]
-        grouped = [{**c, "count": counts[k]} for k, c in chapters.items() if counts[k]]
-        if counts[""]:
-            grouped.append({"key": "", "label": _UNASSIGNED, "source": "", "count": counts[""]})
-        if chapter is not None:
-            if chapter and chapter not in chapters:
-                raise ValueError("章节已变化，请重新选择")
-            where = "WHERE chapter=?" if chapter else "WHERE chapter NOT IN (SELECT value FROM json_each(?))"
-            param = chapter or _json(list(chapters))
-            for row in conn.execute(cte + "SELECT * FROM active " + where +
-                                    " ORDER BY seq LIMIT 40 OFFSET ?", (param, max(0, offset))):
-                item = json.loads(row["payload"])
-                items.append({**item, "id": row["id"], "title": row["title"], "doc_id": row["doc_id"],
-                              "share_item_id": share_content.question_id(row, item),
-                              "chapter": row["chapter"] if row["chapter"] in chapters else ""})
-    return {"sources": [{key: doc[key] for key in ("id", "title", "category")} for doc in docs],
-            "groups": grouped, "chapters": list(chapters.values()), "items": items}
+    result["browse_sources"] = sorted(browse_sources.values(), key=lambda source: (
+        priorities.get(source["id"], len(_PRIORITY)), source["title"] or "", source["id"]))
+    result["groups"] = [{**c, "count": counts[k]} for k, c in chapters.items() if counts[k]]
+    if counts[""]:
+        result["groups"].append({"key": "", "label": _UNASSIGNED, "source": "", "count": counts[""]})
+    if chapter is None:
+        return result
+
+    from . import question_exam_tags
+    all_chapters = chapter == "all-chapters"
+    items = _visible_rows(conn, None if all_chapters else chapter, chapters, source_id=source_id)
+    question_exam_tags.decorate(conn, items)
+    result["exam_distribution"] = question_exam_tags.distribution(items, by_chapter=all_chapters)
+    if tags:
+        items = [item for item in items if item["exam_tag"]["status"] == "done" and item["exam_tag"]["tag"] in tags]
+    typed = [(item, _question_type(item)) for item in items]
+    type_counts = Counter(kind for _, kind in typed)
+    selected = question_type
+    if question_type == "auto":
+        selected = next((kind for kind in _QUESTION_TYPES if type_counts[kind]), None)
+    result["question_types"] = [{"key": kind, "label": label, "count": type_counts[kind]}
+                                for kind, label in _QUESTION_TYPES.items()
+                                if kind != "other" or type_counts[kind] or selected == kind]
+    result["selected_type"] = selected
+    if selected:
+        items = [item for item, kind in typed if kind == selected]
+    offset = max(0, offset)
+    result.update(items=items[offset:offset+40], filtered_count=len(items))
+    return result
 
 
 def assign(conn, ident, chapter):
@@ -597,4 +786,7 @@ def assign(conn, ident, chapter):
         count = conn.execute("UPDATE question_bank_items SET chapter=?,manual_chapter=1 WHERE id=?", (chapter, ident)).rowcount
         if not count:
             raise ValueError("题目已变化，请刷新")
+        if share_content.has_table(conn, "question_exam_tag"):
+            conn.execute("UPDATE question_exam_tag SET input_hash='' WHERE question_id=? AND chapter_key IS NULL AND locked=0",
+                         (ident,))
     return {"ok": True}

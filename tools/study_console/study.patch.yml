@@ -1,0 +1,15 @@
+- insert:
+    - id: skills
+      name: '@deepseek-ai/dsh-skill'
+    - id: tool-skill
+      name: '@deepseek-ai/dsh-tool-skill'
+    - id: personal-study-coach
+      name: STUDY_SKILL_MODULE
+    - id: timetable-pipeline
+      name: TIMETABLE_SKILL_MODULE
+    - id: subagent
+      name: '@deepseek-ai/dsh-subagent'
+    - id: subagent-spawn
+      name: '@deepseek-ai/dsh-subagent-spawn-in-process'
+    - id: study-worker
+      name: STUDY_WORKER_MODULE

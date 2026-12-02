@@ -88,6 +88,13 @@ CREATE TABLE IF NOT EXISTS chunks (
 );
 CREATE INDEX IF NOT EXISTS idx_chunks_doc ON chunks(doc_id, ord);
 
+-- 保真摘题输入与对应文档的向量块一同提交。
+CREATE TABLE IF NOT EXISTS pdf_question_material (
+    doc_id       INTEGER PRIMARY KEY REFERENCES documents(id) ON DELETE CASCADE,
+    source_hash  TEXT NOT NULL,
+    payload      BLOB NOT NULL
+);
+
 -- 向量单独存，blob 不参与元数据扫描
 CREATE TABLE IF NOT EXISTS embeddings (
     chunk_id  INTEGER PRIMARY KEY REFERENCES chunks(id) ON DELETE CASCADE,

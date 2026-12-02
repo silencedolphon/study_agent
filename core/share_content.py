@@ -324,14 +324,27 @@ def inventory(conn, doc, log_dir, invalid=None):
                                    chapter=chapter))
 
     if has_table(conn, "question_bank_items"):
-        for row in conn.execute("SELECT id,chapter,payload FROM question_bank_items WHERE doc_id=? AND source_hash=? ORDER BY rowid",
-                                (doc["id"], doc["content_hash"])):
+        from . import question_bank_repair, question_exam_tags
+        alias = question_bank_repair.hidden_clause(conn, "q.id")
+        question_rows = conn.execute("SELECT id,chapter,payload FROM question_bank_items q "
+                                     f"WHERE doc_id=? AND source_hash=? AND {alias} ORDER BY rowid",
+                                     (doc["id"], doc["content_hash"])).fetchall()
+        question_ids = [row["id"] for row in question_rows]
+        exam_tags = question_exam_tags._all_tags(conn, question_ids)
+        reference_answers = question_exam_tags.reference_answers(conn, question_ids)
+        for row in question_rows:
             item = json.loads(row["payload"])
             chapter = _portable_chapter(conn, row["chapter"]) or item.get("portable_chapter")
             payload = {k: v for k, v in item.items() if k not in {"id", "doc_id", "chapter", "portable_chapter", "source_tag", "share_source_id"}}
             record = _record(doc, QUESTION, _identity(QUESTION, item), item.get("stem"),
                              payload=payload, chapter=chapter)
             record["id"] = question_id(doc, item)
+            tag = question_exam_tags.export_tag(exam_tags.get(row["id"]), item, row["chapter"])
+            if tag:
+                record["exam_tag"] = tag
+            reference = question_exam_tags.visible_reference(reference_answers.get(row["id"]), item)
+            if reference:
+                record["exam_reference_answer"] = reference
             records.append(record)
     for path in artifact_paths(log_dir, doc["id"]):
         obj = json.loads(path.read_text(encoding="utf-8"))
@@ -477,7 +490,7 @@ def report(outcomes):
 
 
 def import_questions(conn, doc, records, id_map, conflict):
-    from . import question_bank
+    from . import question_bank, question_bank_repair, question_exam_tags
 
     # execute() (not executescript) keeps this inside the enclosing import transaction.
     for ddl in question_bank._SCHEMA.split(";"):
@@ -485,12 +498,20 @@ def import_questions(conn, doc, records, id_map, conflict):
             conn.execute(ddl)
     existing = {}
     by_source = {}
-    for row in conn.execute("SELECT id,payload FROM question_bank_items WHERE doc_id=? AND source_hash=?",
-                            (doc["id"], doc["content_hash"])):
-        item = json.loads(row["payload"])
-        existing[_identity(QUESTION, item)] = (row["id"], item)
-        if item.get("share_source_id"):
-            by_source[item["share_source_id"]] = (row["id"], item)
+    question_rows = conn.execute("SELECT id,payload FROM question_bank_items WHERE doc_id=? AND source_hash=?",
+                                 (doc["id"], doc["content_hash"])).fetchall()
+    aliases = {}
+    if question_bank_repair.has_aliases(conn):
+        aliases = dict(conn.execute("SELECT a.question_id,a.canonical_id FROM question_bank_alias a "
+                                    "JOIN question_bank_items q ON q.id=a.question_id WHERE q.doc_id=?", (doc["id"],)))
+    previous_rows = {row["id"]: json.loads(row["payload"]) for row in question_rows}
+    for row in question_rows:
+        original = previous_rows[row["id"]]
+        ident = aliases.get(row["id"], row["id"])
+        item = previous_rows.get(ident, original)
+        existing[_identity(QUESTION, original)] = (ident, item)
+        if original.get("share_source_id"):
+            by_source[original["share_source_id"]] = (ident, item)
     report = []
     for row in records:
         payload = row.get("payload")
@@ -501,6 +522,9 @@ def import_questions(conn, doc, records, id_map, conflict):
             report.append((row, "unclassified", "题目格式无法识别"))
             continue
         item = dict(payload)
+        if item.get("fidelity") or "portable_pdf_crops" in item:
+            from . import pdf_fidelity
+            pdf_fidelity.restore_assets(item)
         for field in ("refs", "answer_refs"):
             refs = item.get(field)
             item[field] = [{"chunk_id": id_map[ref["chunk_id"]], "ref": str(ref.get("ref") or "")}
@@ -516,6 +540,12 @@ def import_questions(conn, doc, records, id_map, conflict):
         item.update(source_tag=source_tag(doc), share_source_id=row["id"], portable_chapter=row.get("chapter"))
         item.setdefault("answer", "")
         if hit and conflict == "merge" and (hit[1].get("answer") or not item.get("answer")):
+            receiving_chapter = conn.execute("SELECT chapter FROM question_bank_items WHERE id=?", (hit[0],)).fetchone()[0]
+            tagged = question_exam_tags.import_tag(conn, hit[0], hit[1], receiving_chapter, row.get("exam_tag"), conflict)
+            answered = question_exam_tags.import_reference(conn, hit[0], hit[1], row.get("exam_reference_answer"))
+            if tagged or answered:
+                report.append((row, "success", "已补入考点或 AI 参考答案"))
+                continue
             report.append((row, "skipped", "本地已有同一题和答案"))
             continue
         if hit and conflict == "merge":
@@ -530,6 +560,9 @@ def import_questions(conn, doc, records, id_map, conflict):
                      "chapter=CASE WHEN question_bank_items.manual_chapter THEN question_bank_items.chapter ELSE excluded.chapter END,"
                      "payload=excluded.payload", (ident, doc["id"], item["refs"][0]["chunk_id"], doc["content_hash"], chapter, canonical(item)))
         existing[key] = (ident, item)
+        receiving_chapter = conn.execute("SELECT chapter FROM question_bank_items WHERE id=?", (ident,)).fetchone()[0]
+        question_exam_tags.import_tag(conn, ident, item, receiving_chapter, row.get("exam_tag"), conflict)
+        question_exam_tags.import_reference(conn, ident, item, row.get("exam_reference_answer"))
         clear_hold(conn, doc, row)
         report.append((row, "success", "待归章：目标库尚无对应章节" if row.get("chapter") and not chapter else ""))
     return report

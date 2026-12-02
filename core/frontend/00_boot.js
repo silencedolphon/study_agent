@@ -30,6 +30,7 @@ function safeFocus(el){
 
 // ---------------- 视图 ----------------
 const VIEWS = {
+  console:  {label:'操作台', render: viewConsole},
   assistant:{label:'问答',  render: viewAssistant},
   overview: {label:'总览',  render: viewOverview},
   review:   {label:'复习',  render: viewReview},
@@ -40,9 +41,9 @@ const VIEWS = {
   notes:    {label:'笔记',  render: viewNotes},
 };
 
-const PRIMARY_VIEWS = ['kps', 'review', 'preview', 'assistant', 'docs', 'notes', 'mistakes', 'overview'];
+const PRIMARY_VIEWS = ['console', 'kps', 'review', 'preview', 'assistant', 'docs', 'notes', 'mistakes', 'overview'];
 function renderNav(active){
-  const icons = {kps:'▤', review:'◷', preview:'▧', assistant:'✎', docs:'▱', notes:'▥', mistakes:'◯', overview:'▦'};
+  const icons = {console:'⌘', kps:'▤', review:'◷', preview:'▧', assistant:'✎', docs:'▱', notes:'▥', mistakes:'◯', overview:'▦'};
   const link = k => `<button data-v="${k}" class="${k===active?'on':''}" ${k===active?'aria-current="page"':''}><span class="study-nav-icon" aria-hidden="true">${icons[k]}</span>${VIEWS[k].label}</button>`;
   $('#nav').innerHTML = PRIMARY_VIEWS.map(link).join('');
   $('#nav').querySelectorAll('button[data-v]').forEach(b =>

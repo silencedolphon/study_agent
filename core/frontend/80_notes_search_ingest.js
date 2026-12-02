@@ -151,7 +151,13 @@ async function openChunk(id, before=1, after=1){
     <div class="small muted">${esc(d.target.heading_path||'')}</div>
     <div style="margin-top:14px">${blocks}</div>
     <div class="row" style="margin-top:14px">
+      ${d.coach ? '<button class="act" id="coach-open-hit">查看讲义原页</button>' : ''}
       <button class="ghost" onclick="closeModal()">关闭</button></div>`);
+  if (d.coach) $('#coach-open-hit').onclick=()=>{
+    closeModal();
+    openCoachReader(d.coach.chapter,d.coach.kind,d.coach.point_id,d.coach.document_id,true)
+      .catch(error=>toast(error.message));
+  };
 }
 
 // ---------------- 批量入库（卡 C-0037：多选 + 多管线并发） ----------------

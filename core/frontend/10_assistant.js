@@ -626,7 +626,7 @@ function evPopClose(){
     EVPOP.dataset.deck = '';
     EVPOP.classList.remove('deck-open');
     // 特性1：左侧导图栏状态一并清掉，下一个出处小窗不会继承"加宽 + 抽屉展开"
-    EVPOP.classList.remove('mmkp-has-side', 'mm-tree-open',
+    EVPOP.classList.remove('coach-kp-popup', 'mmkp-has-side', 'mm-tree-open',
       'mmkp-has-teach', 'mm-teach-open');
     MMSIDE.open = false;
     MMTEACH.open = false;
@@ -796,8 +796,9 @@ function evPopShow(el, n){
   // 卡 C-0042：出处小窗贴角标（不居中），顺手摘掉"知识点弹窗"的居中身份，
   // 免得它顶掉知识点弹窗之后还按居中的规矩摆。
   d.dataset.kpPop = '';
+  d.dataset.kp = '';
   // 特性1：出处小窗不显示左侧导图栏（宽屏加宽 / 窄屏抽屉都不该带过来）
-  d.classList.remove('mmkp-has-side', 'mm-tree-open',
+  d.classList.remove('coach-kp-popup', 'mmkp-has-side', 'mm-tree-open',
     'mmkp-has-teach', 'mm-teach-open');
   MMSIDE.open = false;
   MMTEACH.open = false;
@@ -860,8 +861,8 @@ async function evCiteExtras(e, el){
   box.innerHTML = '<div class="small muted">正在取这一页的课件图与知识点…</div>';
   let d;
   try {
-    d = await api('/api/page-kps?doc_id=' + encodeURIComponent(e.doc_id) +
-                  '&source_ref=' + encodeURIComponent(e.source_ref || ''));
+    d = e.coach_targets?.length ? {coach_targets:e.coach_targets} : await api('/api/page-kps?' +
+      new URLSearchParams({doc_id:e.doc_id, chunk_id:e.chunk_id || 0, source_ref:e.source_ref || ''}));
   } catch(err){
     if (!evCiteAlive(pop, n)) return;
     box.innerHTML = `<div class="small muted">这一页的课件图与知识点没取到：${
@@ -886,6 +887,11 @@ function evCiteAlive(pop, n){
 // 小窗里"这一页"那两块 HTML。空态一律**明说原因**（没有页码 / 没有图缓存 /
 // 这一页没有归属的知识点 / 产物是旧格式…），绝不留白也绝不猜。
 function evCiteExtrasHtml(d){
+  if (d.coach_targets?.length){
+    return '<div class="evxttl">对应讲义</div><div class="evkps">' +
+      d.coach_targets.map((point,i)=>`<button type="button" class="ghost" data-cite-lecture="${i}">
+        ${esc(point.name)}${point.page ? ' · 第 ' + esc(point.page) + ' 页' : ''}</button>`).join('') + '</div>';
+  }
   const sl = d.slide || {};
   const pages = d.pages || [];
   const slides = sl.slides || [];
@@ -935,6 +941,13 @@ function evCiteExtrasHtml(d){
 }
 
 function evCiteBind(d, el){
+  if (d.coach_targets?.length){
+    document.querySelectorAll('#evpop-extra [data-cite-lecture]').forEach(button=>button.onclick=()=>{
+      const point = d.coach_targets[Number(button.dataset.citeLecture)];
+      openCoachReader(point.chapter,point.kind,point.point_id,point.document_id,true).catch(error=>toast(error.message));
+    });
+    return;
+  }
   const pages = d.pages || [];
   if (pages.length) evCiteSlide(d, pages[0], el);
   document.querySelectorAll('#evpop-pages .kppage').forEach(chip => {

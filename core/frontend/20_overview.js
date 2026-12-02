@@ -137,6 +137,7 @@ async function viewOverview(){
       ${summaryCard('未解决错题', m.open || 0, `累计 ${m.total||0} 道`, 'mistakes')}
       ${summaryCard('笔记', d.notes || 0, '最近记录可在下方打开', 'notes')}
     </div>
+    <section class="card ov-panel" id="overview-timetable" tabindex="-1" aria-label="课程表"></section>
     <div class="ov-panels">
       ${panel(`今日学习队列 · ${Number(k.due)||0} 项待复习`, 'review', queueHtml)}
       ${panel(coursewareError ? '课件复习与自测' : `课件复习与自测 · ${coursewares.length} 份`, 'review', coursewareHtml)}
@@ -171,4 +172,335 @@ async function viewOverview(){
     b.onclick = () => openNote(b.dataset.overviewNote));
   $('#view').querySelectorAll('[data-overview-book-doc]').forEach(b =>
     b.onclick = () => openTextbookReview(Number(b.dataset.overviewBookDoc), Number(b.dataset.overviewBookChapter)));
+  await mountTimetable();
+}
+
+const WEEK_DAYS = ['周一','周二','周三','周四','周五','周六','周日'];
+const TIMETABLE_VIEW = {term:'', weeks:new Map()};
+const TIMETABLE_DAY = 86_400_000;
+
+function timetableSlot(row){
+  const periods = row.start_period ? (row.start_period===row.end_period
+    ? `第 ${row.start_period} 节` : `第 ${row.start_period}–${row.end_period} 节`) : '';
+  return [row.start_time ? `${row.start_time}–${row.end_time}` : '',periods].filter(Boolean).join(' · ');
+}
+
+function timetableWeeks(weeks){
+  const ranges = [];
+  for (const week of weeks || []){
+    const last = ranges.at(-1);
+    if (last && last[1]+1===week) last[1]=week;
+    else ranges.push([week,week]);
+  }
+  return ranges.map(([start,end])=>start===end?String(start):`${start}-${end}`).join(',');
+}
+
+function parseTimetableWeeks(text){
+  const weeks = new Set();
+  for (const part of String(text).split(/[,，、\s]+/).filter(Boolean)){
+    const match = /^(\d{1,2})(?:-(\d{1,2}))?$/.exec(part);
+    const first = Number(match?.[1]), last = Number(match?.[2] || match?.[1]);
+    if (!match || first<1 || last<first || last>60) throw new Error('周次可填写为 1-4,6,8。');
+    for (let week=first;week<=last;week++) weeks.add(week);
+  }
+  return [...weeks];
+}
+
+function timetablePeriodName(period){
+  const digits = '零一二三四五六七八九';
+  const tens = Math.floor(period/10), ones = period%10;
+  return '第' + (tens ? (tens===1?'':digits[tens])+'十'+(ones?digits[ones]:'') : digits[ones]) + '节';
+}
+
+function timetableCourseKey(title){
+  return title.normalize('NFKC').trim().replace(/\s+/g,' ').toLowerCase();
+}
+
+function timetableGrid(lessons, nPeriods, firstDay, today, week, courseColors){
+  const clockKey = row => row.start_time+'–'+row.end_time;
+  const clockSlots = [...new Set(lessons.filter(row=>!row.start_period).map(clockKey))].sort();
+  const days = WEEK_DAYS.map((_,i)=>{
+    const entries = lessons.filter(row=>row.weekday===i+1);
+    const blocks = [];
+    const numbered = entries.filter(row=>row.start_period).sort((a,b)=>a.start_period-b.start_period);
+    for (const lesson of numbered){
+      let block = blocks.at(-1);
+      if (!block || block.end<lesson.start_period){
+        block = {end:0,laneEnds:[],placements:[]};
+        blocks.push(block);
+      }
+      let lane = block.laneEnds.findIndex(end=>end<lesson.start_period);
+      if (lane<0) lane = block.laneEnds.length;
+      block.end = Math.max(block.end,lesson.end_period);
+      block.laneEnds[lane] = lesson.end_period;
+      block.placements.push({lesson,lane});
+    }
+    const clockEntries = clockSlots.map(range=>entries.filter(row=>!row.start_period && clockKey(row)===range));
+    const tracks = Math.max(1,...blocks.map(block=>block.laneEnds.length),...clockEntries.map(rows=>rows.length));
+    const slots = Array.from({length:nPeriods+clockSlots.length},()=>Array(tracks).fill(null));
+    const place = (lesson,firstRow,lastRow,lane,laneCount) => {
+      const firstTrack = Math.floor(lane*tracks/laneCount);
+      const nextTrack = Math.floor((lane+1)*tracks/laneCount);
+      for (let row=firstRow;row<=lastRow;row++) slots[row].fill(false,firstTrack,nextTrack);
+      slots[firstRow][firstTrack] = {lesson,rowSpan:lastRow-firstRow+1,colSpan:nextTrack-firstTrack};
+    };
+    for (const block of blocks){
+      for (const {lesson,lane} of block.placements){
+        place(lesson,lesson.start_period-1,lesson.end_period-1,lane,block.laneEnds.length);
+      }
+    }
+    clockEntries.forEach((rows,i)=>rows.forEach((lesson,lane)=>place(lesson,nPeriods+i,nPeriods+i,lane,rows.length)));
+    return {tracks,slots};
+  });
+  const lessonCard = lesson => `<button class="ov-lesson" type="button" data-lesson="${lesson.id}" title="编辑 ${esc(lesson.title)}">
+    <strong>${esc(lesson.title)}</strong><span>${esc(timetableSlot(lesson))}</span>
+    ${lesson.location || lesson.teacher ? `<span>${esc([lesson.location,lesson.teacher].filter(Boolean).join(' · '))}</span>`:''}
+    ${!week && lesson.weeks.length ? `<span>第 ${timetableWeeks(lesson.weeks)} 周</span>` : ''}</button>`;
+  const dates = WEEK_DAYS.map((day,i)=>{
+    const value = firstDay===null ? null : firstDay+i*TIMETABLE_DAY;
+    const date = value===null ? null : new Date(value);
+    return `<th scope="colgroup" colspan="${days[i].tracks}" ${value===today?'class="ov-today" aria-current="date"':''}>${day}${date
+      ? `<time datetime="${date.toISOString().slice(0,10)}">${date.getUTCMonth()+1}月${date.getUTCDate()}日</time>` : ''}</th>`;
+  }).join('');
+  const renderSlots = row => days.map(({slots})=>{
+    const cells = slots[row];
+    let html = '';
+    for (let i=0;i<cells.length;i++){
+      const cell = cells[i];
+      if (cell===false) continue;
+      if (cell){
+        const {lesson,rowSpan,colSpan} = cell;
+        const hue = courseColors.get(timetableCourseKey(lesson.title));
+        html += `<td class="ov-slot ov-occupied" rowspan="${rowSpan}" colspan="${colSpan}" style="--course-hue:${hue}">${lessonCard(lesson)}</td>`;
+      } else {
+        const start = i;
+        while (cells[i+1]===null) i++;
+        html += `<td class="ov-slot" colspan="${i-start+1}"></td>`;
+      }
+    }
+    return html;
+  }).join('');
+  const periodRows = Array.from({length:nPeriods},(_,i)=>
+    `<tr><th scope="row" class="ov-period">${timetablePeriodName(i+1)}</th>${renderSlots(i)}</tr>`).join('');
+  const clockRows = clockSlots.map((range,i)=>
+    `<tr><th scope="row" class="ov-period ov-clock">${esc(range)}</th>${renderSlots(nPeriods+i)}</tr>`).join('');
+  const columns = days.map(({tracks})=>
+    `<colgroup><col class="ov-day-col" span="${tracks}" style="--week-tracks:${WEEK_DAYS.length*tracks}"></colgroup>`).join('');
+  return `<table class="ov-week" aria-label="周课程表"><colgroup><col class="ov-period-col"></colgroup>${columns}
+    <thead><tr><th scope="col" class="ov-period">节次</th>${dates}</tr></thead>
+    <tbody>${periodRows}${clockRows}</tbody></table>`;
+}
+
+async function mountTimetable(){
+  const host = $('#overview-timetable');
+  if (!host) return;
+  const heading = '<div class="ov-panel-head"><h2>课程表</h2>';
+  host.innerHTML = heading + '</div><div class="ov-empty" role="status">正在读取课程表…</div>';
+  try {
+    const {lessons} = await api('/api/timetable');
+    if (!host.isConnected) return;
+    const courseTitles = new Set([...lessons].sort((a,b)=>a.id-b.id).map(row=>timetableCourseKey(row.title)));
+    // Step around the hue wheel to keep the first few course colors far apart.
+    const courseColors = new Map([...courseTitles].map((title,i)=>[title,((165+i*137.508)%360).toFixed(1)]));
+    const now = new Date();
+    const today = now.getDay() || 7;
+    const todayDate = Date.UTC(now.getFullYear(),now.getMonth(),now.getDate());
+    const thisMonday = todayDate-(today-1)*TIMETABLE_DAY;
+    const terms = [...new Set(lessons.map(row=>row.term).filter(Boolean))].sort().reverse();
+    if (!terms.includes(TIMETABLE_VIEW.term)) TIMETABLE_VIEW.term = terms[0] || '';
+    host.innerHTML = heading + `<div class="row"><button type="button" class="ghost" id="lesson-import">导入教务课表</button>
+      <button type="button" class="ghost" id="lesson-add">添加课程</button></div></div>
+      ${terms.length?'<div class="row ov-term-controls"><label>学期 <select id="lesson-term">' +
+        terms.map(term=>`<option value="${esc(term)}">${esc(term)}</option>`).join('')+
+        '</select></label><label>周次 <select id="lesson-week"></select></label></div>':''}
+      <div class="small muted" id="lesson-date-hint" hidden></div>
+      <div class="ov-week-scroll" role="region" aria-label="课表" tabindex="0"></div>`;
+    const termSelect = $('#lesson-term',host), weekSelect = $('#lesson-week',host);
+    const hint = $('#lesson-date-hint',host);
+    const paint = () => {
+      const term = TIMETABLE_VIEW.term;
+      const rows = lessons.filter(row=>row.term===term);
+      const dates = [...new Set(rows.map(row=>row.term_start_date).filter(Boolean))];
+      const termStart = dates.length===1 ? Date.parse(dates[0]) : NaN;
+      const dated = Number.isFinite(termStart);
+      const currentWeek = dated ? Math.floor((todayDate-termStart)/(7*TIMETABLE_DAY))+1 : 0;
+      const lastWeek = rows.reduce((last,row)=>Math.max(last,...row.weeks),1);
+      const weekCount = lastWeek===1 && !rows.some(row=>row.weeks.length)
+        ? Math.max(1,Math.min(currentWeek,60)) : lastWeek;
+      const week = term ? Math.min(TIMETABLE_VIEW.weeks.get(term) ?? (dated ? Math.max(1,currentWeek) : 0),weekCount) : 0;
+      const monday = !term ? thisMonday : dated && week>0 ? termStart+(week-1)*7*TIMETABLE_DAY : null;
+      if (weekSelect){
+        weekSelect.innerHTML = '<option value="0">全部周次</option>' +
+          Array.from({length:weekCount},(_,i)=>`<option value="${i+1}">第 ${i+1} 周</option>`).join('');
+        weekSelect.value = String(week);
+      }
+      hint.textContent = dates.length>1 ? '本学期的第 1 周日期不一致。统一后可显示日期。' :
+        term && !dated ? '在课程详情中补填第 1 周周一后可显示日期。' :
+        term && !week ? '选择具体周次后可查看日期。' : '';
+      hint.hidden = !hint.textContent;
+      const schedule = lessons.filter(row=>!row.term || row.term===term);
+      const entries = schedule.filter(row=>!week || !row.weeks.length || row.weeks.includes(week));
+      const nPeriods = schedule.reduce((last,row)=>Math.max(last,row.end_period || 0),12);
+      $('.ov-week-scroll',host).innerHTML = timetableGrid(entries,nPeriods,monday,todayDate,week,courseColors);
+      host.querySelectorAll('[data-lesson]').forEach(button=>button.onclick=()=>{
+        const lesson = lessons.find(row=>row.id===Number(button.dataset.lesson));
+        if (lesson) editTimetableLesson(lesson,host);
+      });
+    };
+    if (termSelect){
+      termSelect.value = TIMETABLE_VIEW.term;
+      termSelect.onchange = () => { TIMETABLE_VIEW.term=termSelect.value; paint(); };
+      weekSelect.onchange = () => { TIMETABLE_VIEW.weeks.set(TIMETABLE_VIEW.term,Number(weekSelect.value)); paint(); };
+    }
+    paint();
+    $('#lesson-add',host).onclick = () => editTimetableLesson({weekday:today},host);
+    $('#lesson-import',host).onclick = openTimetableImport;
+  } catch(error){
+    if (!host.isConnected) return;
+    host.innerHTML = heading + '<button type="button" class="ghost">重试</button></div>' +
+      `<div class="ov-empty" role="status">${esc(error.message)}</div>`;
+    $('button',host).onclick = mountTimetable;
+  }
+}
+
+function openTimetableImport(){
+  modal(`<h2>导入教务课表</h2><form id="school-timetable-form" class="ov-lesson-form" autocomplete="off">
+    <label>读取方式<select name="mode"><option value="offline">上传 HAR 或 JSON</option>
+      <option value="live">从华科 HUB 读取</option></select></label>
+    <label id="school-timetable-file">课表文件<input name="file" type="file" accept=".har,.json,application/json"></label>
+    <label id="school-timetable-curl" hidden>课表请求的 cURL (bash)
+      <textarea name="curl" rows="3" autocomplete="off" spellcheck="false"></textarea>
+      <small>登录教务并打开课表，在网络面板找到 getStudentScheduleByXqh 或 getStudentScheduleByzc，再复制 cURL (bash)。只在此窗口粘贴。</small></label>
+    <label>学期<input name="term" placeholder="例如 2026-2027-1" maxlength="30">
+      <small>在线、HAR 和原始 JSON 需要填写。已标注学期的标准课表可留空。</small></label>
+    <label>第 1 周周一（选填）<input name="term_start_date" type="date"></label>
+    <div id="school-timetable-result" aria-live="polite"></div>
+    <div class="row ov-lesson-actions">
+      <button type="button" class="ghost" id="school-timetable-close">关闭</button>
+      <button type="submit" class="act">读取课表</button>
+      <button type="button" class="act" id="school-timetable-save" hidden>导入到总览</button>
+    </div></form>`);
+  const form=$('#school-timetable-form'), result=$('#school-timetable-result',form);
+  const submit=$('button[type=submit]',form), save=$('#school-timetable-save',form);
+  let prepared = null;
+  const alive = () => form.isConnected && $('#school-timetable-form')===form;
+  const errorLine = text => { result.textContent=text; result.classList.add('console-error'); };
+  form.elements.mode.onchange = () => {
+    const live = form.elements.mode.value === 'live';
+    $('#school-timetable-file',form).hidden=live;
+    $('#school-timetable-curl',form).hidden=!live;
+    form.elements.curl.value='';
+  };
+  $('#school-timetable-close',form).onclick=closeModal;
+  form.onsubmit = async event=>{
+    event.preventDefault();
+    if (submit.disabled) return;
+    const {mode,file,curl,term,term_start_date}=form.elements;
+    const attachment = file.files[0];
+    const request = {mode:mode.value,term:term.value,term_start_date:term_start_date.value};
+    if (request.mode==='offline' && !attachment) return errorLine('请选择 HAR 或 JSON 文件。');
+    if (attachment?.size>16*1024*1024 && request.mode==='offline') return errorLine('文件超过 16 MB，请只导出课表页的请求。');
+    prepared=null;
+    save.hidden=true;
+    submit.disabled=true;
+    result.classList.remove('console-error');
+    result.textContent='正在读取教务课表…';
+    try {
+      const content = request.mode==='live' ? curl.value : await attachment.text();
+      curl.value='';
+      const preview = await api('/api/timetable/prepare',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...request,content})});
+      if (!alive()) return;
+      prepared=preview;
+      result.innerHTML = `<p>${esc([preview.school,preview.term].filter(Boolean).join(' · '))}
+        · ${preview.courses} 门课 · ${preview.meetings} 条安排</p><ul class="ov-import-preview">${preview.rows.map(row=>
+        `<li>${esc(WEEK_DAYS[row.weekday-1]+' · '+timetableSlot(row)+' · '+row.title)}</li>`).join('')}</ul>
+        ${preview.warning_count ? '<p class="small muted">来源报告有解析提示，请核对课表预览。</p>' : ''}`;
+      save.hidden=false;
+    } catch(error){ if(alive()) errorLine(error.message); }
+    finally{ submit.disabled=false; }
+  };
+  save.onclick = async () => {
+    if (!prepared || save.disabled) return;
+    save.disabled=submit.disabled=true;
+    try {
+      const done=await api('/api/timetable/import',{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({import_id:prepared.id})});
+      TIMETABLE_VIEW.term=done.term;
+      if (alive()) closeModal();
+      toast(done.message);
+      if (CURRENT==='overview') await mountTimetable();
+    } catch(error){ if(alive()) errorLine(error.message); }
+    finally{ save.disabled=submit.disabled=false; }
+  };
+}
+
+function editTimetableLesson(lesson,host){
+  modal(`<h2>${lesson.id?'编辑课程':'添加课程'}</h2>
+    <form id="lesson-form" class="ov-lesson-form">
+      <label>课程名称<input name="title" required maxlength="100" value="${esc(lesson.title || '')}"></label>
+      <div class="ov-lesson-when">
+        <label>星期<select name="weekday">${WEEK_DAYS.map((day,i)=>`<option value="${i+1}" ${i+1===lesson.weekday?'selected':''}>${day}</option>`).join('')}</select></label>
+        <label>开始<input name="start_time" type="time" value="${esc(lesson.start_time || '')}"></label>
+        <label>结束<input name="end_time" type="time" value="${esc(lesson.end_time || '')}"></label>
+      </div>
+      <label>地点（选填）<input name="location" maxlength="120" value="${esc(lesson.location || '')}"></label>
+      <details ${lesson.term || lesson.start_period || lesson.teacher || lesson.weeks?.length?'open':''}><summary>学期、节次与教师</summary>
+        <div class="ov-lesson-when">
+          <label>学期<input name="term" placeholder="例如 2026-2027-1" maxlength="30" value="${esc(lesson.term || '')}"></label>
+          <label>开始节次<input type="number" name="start_period" min="1" max="30" value="${esc(lesson.start_period || '')}"></label>
+          <label>结束节次<input type="number" name="end_period" min="1" max="30" value="${esc(lesson.end_period || '')}"></label>
+        </div>
+        <label>第 1 周周一<input type="date" name="term_start_date" value="${esc(lesson.term_start_date || '')}"></label>
+        <label>上课周次<input name="weeks" placeholder="例如 1-4,6,8" value="${esc(timetableWeeks(lesson.weeks))}"></label>
+        <label>教师<input name="teacher" maxlength="120" value="${esc(lesson.teacher || '')}"></label>
+      </details>
+      <label>备注（选填）<textarea name="notes" maxlength="500" rows="3">${esc(lesson.notes || '')}</textarea></label>
+      <p class="small" id="lesson-error" role="alert" hidden></p>
+      <div class="row ov-lesson-actions">
+        ${lesson.id?'<button type="button" class="ghost" id="lesson-delete">删除课程</button>':''}
+        <button type="button" class="ghost" id="lesson-cancel">取消</button>
+        <button type="submit" class="act">保存</button>
+      </div>
+    </form>`);
+  const form = $('#lesson-form'), remove = $('#lesson-delete',form);
+  const controls = [...form.elements];
+  const target = lesson.id ? {id:lesson.id,revision:lesson.revision} : {};
+  const submit = async (action, payload) => {
+    controls.forEach(control=>control.disabled=true);
+    const errorLine = $('#lesson-error',form);
+    errorLine.hidden = true;
+    try {
+      await api('/api/timetable/'+action,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+      if (form.isConnected && $('#lesson-form') === form) closeModal();
+      if (host.isConnected) await mountTimetable();
+    } catch(error){
+      errorLine.textContent = error.message;
+      errorLine.hidden = false;
+    } finally {
+      controls.forEach(control=>control.disabled=false);
+    }
+  };
+  form.onsubmit = event => {
+    event.preventDefault();
+    const data = Object.fromEntries(new FormData(form));
+    try {
+      submit('save',{...data,weekday:Number(data.weekday), start_period:Number(data.start_period)||null,
+        end_period:Number(data.end_period)||null,weeks:parseTimetableWeeks(data.weeks),...target});
+    } catch(error){
+      const target = $('#lesson-error',form);
+      target.textContent=error.message;
+      target.hidden=false;
+    }
+  };
+  $('#lesson-cancel',form).onclick = closeModal;
+  if (remove) remove.onclick = async () => {
+    // The existing confirmation dialog occupies the same modal.
+    if (await confirmBox('删除课程？',`将从每周课程表移除「${lesson.title}」。`)){
+      try {
+        await api('/api/timetable/delete',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(target)});
+      } catch(error){ toast(error.message); }
+      if (host.isConnected) await mountTimetable();
+    } else if (host.isConnected) editTimetableLesson(lesson,host);
+  };
+  safeFocus(form.elements.title);
 }

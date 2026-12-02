@@ -78,8 +78,16 @@ async function mmLinksToggle(d){
         Number(MMPOP.docId) !== did || String(evPopEl().dataset.kp || '') !== kid) return;
     box.innerHTML = mmLinkRender(data);
     box.querySelectorAll('[data-mm-link-doc]').forEach(button => {
-      button.onclick = () => mmOpenKp(button.dataset.mmLinkKp, button.dataset.mmLinkName,
-        MMPOP.anchor, false, Number(button.dataset.mmLinkDoc));
+      button.onclick = () => {
+        const kp = button.dataset.mmLinkKp, doc = Number(button.dataset.mmLinkDoc);
+        if (String(kp).startsWith('coach-')){
+          openCoachReader('', 'lecture', kp, doc).catch(error=>toast(error.message));
+        } else {
+          if (evPopEl().classList.contains('coach-kp-popup')) evPopClose();
+          evPopEl().dataset.kpPop = '1';
+          mmOpenKp(kp, button.dataset.mmLinkName, MMPOP.anchor, false, doc);
+        }
+      };
     });
     box.querySelectorAll('[data-mm-link-source]').forEach(button => {
       button.onclick = () => { const id = Number(button.dataset.mmLinkSource); evPopClose(); openChunk(id); };

@@ -2374,24 +2374,10 @@ def _load_md_prompts(path: Path, tags: list, optional: list = ()) -> dict:
 def load_struct_prompts(path: str | os.PathLike | None = None) -> dict:
     """结构生成的四个提示词块（map 的 sys/user + reduce 的 sys/user）。"""
     p = _prompt_path_v2(STRUCT_PROMPT_NAME, path)
-    tags = [("PROMPT-STRUCT-SYS", "sys"), ("PROMPT-STRUCT-USER", "user"),
-            ("PROMPT-STRUCT-MERGE-SYS", "merge_sys"), ("PROMPT-STRUCT-MERGE-USER", "merge_user")]
-    prompts = _load_md_prompts(p, tags)
-    # Existing data snapshots can ship an older default alongside the user's library.
-    # Update only the old stock clauses, preserving any edits elsewhere in that prompt.
-    old_map = ('**分几层由你判断**——一个章节里如果同时讲了"分类 → 每一类的判据 → 判据的例外"，\n'
-               '   就该往下分成三层四层，不要为了整齐把它们压平；**四到五级都可以**。')
-    old_merge = '**层级深浅由你判断**：内容确实是逐层展开就继续往下分，四到五级都可以；'
-    rule = ('**层级深度不设固定上限**：按课件知识点的实际从属关系逐层展开，'
-            '直到内容没有更细的从属关系。并列内容保持同层，不凭空添加层级。')
-    updated = {"sys": prompts["sys"].replace(old_map, rule),
-               "merge_sys": prompts["merge_sys"].replace(old_merge, rule)}
-    if path is None and any(value != prompts[key] for key, value in updated.items()):
-        prompts.update(updated)
-        fingerprint = json.dumps([prompts["sha256"], *updated.values()], ensure_ascii=False)
-        prompts["sha256"] = hashlib.sha256(fingerprint.encode("utf-8")).hexdigest()
-        prompts["chars"] = sum(len(prompts[key]) for _, key in tags)
-    return prompts
+    return _load_md_prompts(p, [("PROMPT-STRUCT-SYS", "sys"),
+                                ("PROMPT-STRUCT-USER", "user"),
+                                ("PROMPT-STRUCT-MERGE-SYS", "merge_sys"),
+                                ("PROMPT-STRUCT-MERGE-USER", "merge_user")])
 
 
 MATH_FORMAT_INSTRUCTION = r"""
@@ -4940,7 +4926,8 @@ def _v2_structure_block(gen: dict, norm: dict, tasks: list, recs: list,
         "n_nodes": norm["n_nodes"], "n_leaves": norm["n_leaves"],
         "max_level": norm["max_level"],
         "level_histogram": [hist[k] for k in sorted(hist)],
-        "level_rule": "层级按课件知识点的实际从属关系展开，不设固定上限。",
+        "level_rule": ("层级深浅由模型按内容判断（提示词已删掉\u201c最多 3 级\u201d的硬限制，"
+                       "鼓励四到五级）；管线侧没有层级常数，这里只统计、不裁剪"),
         "page_titles": {str(k): v for k, v in sorted(gen["titles"].items())},
         "segment_drafts": [{"segment": d["segment"], "a": d["a"], "b": d["b"],
                             "n_sections": len(d["sections"]),
@@ -5009,7 +4996,7 @@ def _v2_meta(est, kp_prompt, st_prompt, norm, tasks, recs, calls, *, status, sta
                 'seg_pages': int(est.get('seg_pages') or STRUCT_SEG_PAGES),
                 'seg_chars': STRUCT_SEG_CHARS,
                 'page_chars': STRUCT_PAGE_CHARS,
-                'level_rule': '按课件知识点的实际从属关系展开，不设固定上限',
+                'level_rule': '层级不设上限，由模型按内容判断（鼓励四到五级）',
             },
         },
         'price_rule': '非高峰 $%.2f/1M 入 + $%.2f/1M 出，汇率 %.1f（同 core/outline.py）；思考 token 计入 completion（出）' % (PRICE_IN, PRICE_OUT, FX),

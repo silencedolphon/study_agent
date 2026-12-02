@@ -260,6 +260,10 @@ def _terms_decision(plan: dict, previous=None, *, db_path=None, log_dir=None) ->
     if any(isinstance(row, dict) and str(row.get("term") or "").strip()
            for row in old_terms):
         return {"enabled": False, "reason": "本章已有教材名词解释"}
+    generation = previous.get("terms_generation") if isinstance(previous, dict) else {}
+    if isinstance(generation, dict) and generation.get("status") == "generated":
+        return {"enabled": False, "reason": "本章已完成教材名词提取"}
+
     from . import deck_chapter
 
     db = Path(db_path if db_path is not None else config.DB_PATH)
@@ -616,7 +620,7 @@ def _resume_state(plan: dict, previous: dict, pending_data: dict,
     terms_missing = False
     if include_terms:
         for segment_hash, part in list(done.items()):
-            if "terms" not in part or part.get("terms_requested") is False:
+            if "terms" not in part:
                 done.pop(segment_hash, None)
                 partial.add(segment_hash)
                 terms_missing = True
@@ -912,7 +916,6 @@ def _call(segment: dict, plan: dict, run_context=None, include_terms=False) -> d
     focus_ok = isinstance(focus_raw, list)
     exam_focus = _clean_exam_focus(focus_raw)
     return {"points": points, "terms": terms, "exam_focus": exam_focus,
-            "terms_requested": include_terms,
             "partial": bool(invalid or not terms_ok or not focus_ok),
             "invalid_points": int(invalid),
             "terms_schema_missing": not terms_ok,

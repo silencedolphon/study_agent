@@ -19,6 +19,7 @@ const STATE = {
 const DOC_STATUS = {ok:'正常', partial:'部分完成', failed:'处理失败', error:'处理失败'};
 
 let DOCS_PAGE_SUBJECT = '';
+const DOCS_UPLOADS = new Map();
 async function viewDocs(){
   if (!SUBJ.loaded) await subjLoad();
   const pageSubject = SUBJ.loaded ? SUBJ.cur : '';
@@ -31,11 +32,15 @@ async function viewDocs(){
   if (SUBJ.cur !== pageSubject || CURRENT !== 'docs' || DOCS_TAB !== 'main') return;
   DOCS_PAGE_SUBJECT = pageSubject;
   const raw = rawRes;
+  const coachMode = raw.coach_mode === true;
+  const chapterFolder = file => /^(教材|考试资料)\//.test(file.rel.replace(/\\/g,'/'));
+  const isBook = file => file.coach_category === '教材';
+  const canIngestBook = file => coachMode ? isBook(file) && chapterFolder(file) : chapterFolder(file);
   const documents = docsRes.documents;
   const rawFiles = raw.files;
   const orphans = raw.orphans || [];
   const c = raw.counts || {};
-  const pendingFiles = rawFiles.filter(f => f.state !== 'indexed' && f.supported);
+  const pendingFiles = rawFiles.filter(f => f.state !== 'indexed' && f.supported && (!coachMode || canIngestBook(f)));
   const pending = pendingFiles.length;
 
   const rows = documents.map(d => {
@@ -50,8 +55,8 @@ async function viewDocs(){
         : `<span class="badge warn">${esc(DOC_STATUS[d.status] || d.status || '待处理')}</span>`}</td>
       <td class="small muted">${fmtTime(d.indexed_at)}</td>
       <td class="ds-actions"><details class="row-actions"><summary aria-label="更多资料操作" title="更多操作">⋯</summary><div class="row-actions-menu">
-        <button class="ghost" onclick="reindexOne(${d.id})"
-          title="按文件内容重新整理">重新入库</button>
+        ${coachMode ? '' : `<button class="ghost" onclick="reindexOne(${d.id})"
+          title="按文件内容重新整理">重新入库</button>`}
         <button class="ghost" onclick="openShareExport(${d.id},
           ${JSON.stringify(d.title||d.path).replace(/"/g,'&quot;')})"
           title="把这份资料打成分享包">导出分享包</button>
@@ -70,14 +75,18 @@ async function viewDocs(){
   }).join('');
 
   const fileRows = rawFiles.map(f => {
-    const st = f.chapter_upgrade ? {label:'待按章入库', cls:'warn'} : STATE[f.state] || {label:f.state, cls:''};
+    const st = coachMode && !isBook(f) ? {label:f.doc_id ? '原件 · 有旧索引' : '原件', cls:''} :
+      f.chapter_upgrade ? {label:'待按章入库', cls:'warn'} : STATE[f.state] || {label:f.state, cls:''};
     const acts = [];
     let primary = '';
-    if (f.state === 'indexed') {
+    if (canIngestBook(f) && f.supported){
+      primary = `<button class="act" data-coach-book="${esc(f.rel)}"
+        data-force="${f.state === 'indexed'}">${f.state === 'indexed'?'重新按章入库':'按章入库'}</button>`;
+    } else if (!coachMode && f.state === 'indexed') {
       acts.push(`<button class="ghost" onclick="reindex('${esc(f.rel)}', true)">重新入库</button>`);
       acts.push(`<button class="ghost" onclick="deleteDoc(${f.doc_id}, '${esc(f.rel)}', '${esc(f.name)}')"
         style="color:var(--bad)">移除资料</button>`);
-    } else if (f.supported) {
+    } else if (!coachMode && f.supported) {
       primary = `<button class="act" onclick="reindex('${esc(f.rel)}')">入库</button>`;
     }
     acts.push(`<button class="ghost" onclick="renameRawFile(${f.doc_id || 'null'}, ${JSON.stringify(f.rel).replace(/"/g,'&quot;')}, ${JSON.stringify(f.name).replace(/"/g,'&quot;')})"
@@ -115,61 +124,33 @@ async function viewDocs(){
     ${tabBar}
     <div class="card" style="margin-top:14px">
       <h2>添加资料</h2>
-
       <div class="sub" style="margin:10px 0 6px">
-        选择分类文件夹后，粘贴本机路径或拖入文件。教材和考试资料按章入库。
+        ${coachMode ? '教材上传后可在文件列表按章入库。课件和考试资料由操作台按需读取。' : '教材和考试资料上传后可在文件列表按章入库。'}
       </div>
       <div class="row">
-        <!-- 卡 C-0074：占位符原来写的是作者本机的绝对路径（含开发者用户名）。
-             这一栏是给**拿到 exe 的外部用户**看的，写别人的用户名既没用、
-             又是把开发者痕迹印在了界面上。改成中性示例。 -->
-        <input id="im-src" placeholder="粘贴本机路径，如 D:\\我的课件\\第一讲.pdf"
-          style="flex:1;min-width:260px">
         <label>分类文件夹 <select id="im-sub">
           <option>课件</option><option>教材</option><option>考试资料</option>
+          ${coachMode ? '<optgroup label="考试资料分类">' + (raw.exam_folders || []).map(folder => `<option value="考试资料/${esc(folder)}">${esc(folder)}</option>`).join('') + '</optgroup>' : ''}
         </select></label>
-        <button class="act" id="im-go">导入</button>
       </div>
-      <div class="sub" style="margin-top:6px">大文件或整个文件夹建议使用本机路径。</div>
-
-      <!-- 卡 C-0083：拖拽入库。刻意紧贴「方式一」——两者都是"把文件放进
-           raw\\"，只是一个粘路径、一个拖文件。也刻意**不占**「方式N」编号：
-           下面 C-0080 的分享包仍是「方式二」，那一节一个字都不动。 -->
-      <div class="dz" id="dz">
-        <div class="dz-hint" id="dz-hint">
-          拖放文件到这里<br><span class="small">上传后可在下方选择入库</span>
+      <div class="dz" id="dz" data-coach-mode="${coachMode}">
+        <div class="dz-hint">
+          拖放文件或文件夹到这里<br><span class="small">上传至 <strong id="dz-folder"></strong></span>
         </div>
         <div class="dz-foot">
-          <label><input type="checkbox" id="dz-auto">
-            上传后立即入库（可能产生 AI 费用）</label>
+          <button type="button" class="ghost" id="dz-pick">选择文件</button>
+          <input type="file" id="dz-files" multiple hidden>
+          ${coachMode ? '' : '<label><input type="checkbox" id="dz-auto"> 上传后立即入库（可能产生 AI 费用）</label>'}
         </div>
         <div class="dz-bar-wrap"><div class="dz-bar" id="dz-bar"></div></div>
-        <div class="dz-foot">
+        <div class="dz-foot" role="status">
           <span id="dz-state">等待文件…</span><span id="dz-pct"></span>
         </div>
         <div id="dz-log"></div>
       </div>
-      <div class="sub" style="margin-top:6px">上传大文件失败时，请改用上方的本机路径。</div>
-
-      <!-- 教材入库专线（卡 C-0089 的入口；C-0122 从重建里恢复）。
-           落点刻意留在「拖拽说明」之后、「raw\\ 文案」之前，与 C-0089 当
-           时一致：它和上面几节是并列的"把资料弄进来"的方式，不是入库动作。 -->
-      <details class="docs-extra"><summary>导入教材</summary><div class="docs-extra-body">
-      <div class="sub">教材会按章节整理，较大的文件可能需要较长时间。</div>
-      <div class="row" style="margin-top:6px">
-        <input id="tb-src"
-          placeholder="教材文件或文件夹的本机路径，如 D:\\教材\\药理学 第6版.pdf"
-          style="flex:1;min-width:260px">
-        <button class="act" id="tb-go" onclick="tbIngest()">导入教材</button>
-      </div>
-      <div class="row" style="margin-top:8px">
-        <label class="small muted"><input type="checkbox" id="tb-force">
-          强制重新整理（已有知识点出处可能失效）</label>
-      </div>
       <div id="tb-log"></div>
-      </div></details>
 
-      <div class="row docs-main-actions" style="margin-top:16px">
+      ${coachMode ? `<div class="row"><button class="ghost" onclick="coachGo('lecture')">前往自学教练</button></div>` : `<div class="row docs-main-actions" style="margin-top:16px">
         <button class="act" onclick="reindex(null)">入库待处理文件</button>
         ${pending ? `<span class="badge warn">${pending} 个待入库</span>`
           : `<span class="badge ok">${c.unsupported ? '可入库的都已入库' : '全部已入库'}</span>${
@@ -180,7 +161,7 @@ async function viewDocs(){
             <button class="ghost" onclick="reindex(null, true)">全部重新入库</button>
             <button class="ghost" onclick="openCleanup()">清理失效记录</button>
           </div></details>
-      </div>
+      </div>`}
 
       <!-- 方式二：导入分享包（卡 C-0080）。刻意放在卡片末尾：不动上面任何一段
            既有布局与文案，只往下接一节。 -->
@@ -195,7 +176,7 @@ async function viewDocs(){
       </div>
       </div></details>
     </div>
-    <details class="docs-batch" ${BATCH.id?'open':''}><summary>批量选择文件入库</summary>${batchCard(pendingFiles)}</details>
+    ${coachMode?'':`<details class="docs-batch" ${BATCH.id?'open':''}><summary>批量选择文件入库</summary>${batchCard(pendingFiles)}</details>`}
 
     <div class="card" style="margin-top:14px">
       <h2>本机文件 · ${rawFiles.length} 个</h2>
@@ -217,9 +198,11 @@ async function viewDocs(){
         : `<div class="empty">「${DOCS_TABS[DOCS_TAB]}」还没有已入库的资料。</div>`}
     </div>
     ${orphanNote}`;
-  bindUpload();
-  bindDropzone();   // 卡 C-0083：拖拽入库。bindUpload() 内部一行都没动
-  bindBatch(pendingFiles);
+  bindShareImport();
+  bindDropzone(pageSubject);
+  if (!coachMode) bindBatch(pendingFiles);
+  document.querySelectorAll('[data-coach-book]').forEach(button=>button.onclick=()=>
+    tbIngest(button.dataset.coachBook, button.dataset.force==='true'));
   docSelReset();    // 卡 C-0084：批量真删的选中集。上面三行一行都没动
   const rawAll = $('#raw-delete-all');
   if (rawAll) rawAll.onchange = () => document.querySelectorAll('.raw-delete-cb').forEach(cb => { cb.checked = rawAll.checked; });
@@ -249,34 +232,7 @@ async function deleteSelectedRawFiles(){
   } catch(e){ toast('批量删除失败：' + e.message); }
 }
 
-function bindUpload(){
-  // 方式一：从本机路径导入
-  const imp = $('#im-go');
-  if (imp) imp.onclick = async () => {
-    const src = $('#im-src').value.trim();
-    if (!src) return toast('请填写本机路径');
-    const sub = $('#im-sub').value.trim();
-    imp.disabled = true; imp.textContent = '导入中…';
-    try {
-      const r = await api('/api/import', {method:'POST',
-        headers:{'Content-Type':'application/json'},
-        body: JSON.stringify({src, sub})});
-      if (r.error) { toast(r.error); return; }
-      let msg = `已导入 ${r.copied} 个文件（${fmtSize(r.total_bytes)}）到 raw\\${sub}`;
-      if (r.renamed) msg += `，${r.renamed} 个重命名`;
-      if (r.skipped) msg += `，${r.skipped} 个跳过`;
-      if (r.errors && r.errors.length) msg += `，${r.errors.length} 个失败`;
-      toast(msg);
-      go('docs');
-    } catch(e){
-      toast('导入失败：' + e.message);
-    } finally {
-      imp.disabled = false; imp.textContent = '导入';
-    }
-  };
-
-  // 方式二：导入分享包（卡 C-0080）。按钮行为与「方式一」并列，**不改动上面
-  // 任何一行**——方式一的路径导入逻辑逐字保留。
+function bindShareImport(){
   const shOpen = $('#sh-open');
   if (shOpen) shOpen.onclick = () => {
     const z = $('#sh-zip').value.trim();
@@ -290,223 +246,150 @@ function bindUpload(){
 
 }
 
-// ---------------- 拖拽入库（卡 C-0083）----------------
-//
-// 需求：入库方式除了「粘贴本机路径」，还要能**把文件拖进入库区**就入库。
-//
-// 为什么非走上传不可：浏览器出于安全只把 File 对象交给页面、**不给
-// file.path**（Chrome/Edge 都是如此）⇒ 拖拽拿不到本机路径，只能把字节
-// 真的传一遍。于是它天生受浏览器/连接层限制：单文件几百 MB 会 fail to
-// fetch（用户实测 645MB），那种文件要走「方式一」——那条路不经过 HTTP。
-//
-// 落盘位置与「方式一」完全一致（raw\\ + #im-sub 里的子文件夹值），
-// 落盘后同样**不自动入库**：入库要识图（约 25 秒/页且按页计费），
-// 默认交给人去「批量入库」勾选。只有勾了复选框才接着跑入库。
-//
-// 上传用的是既有的 `/api/upload` → `api_upload()` → `_parse_multipart_stream()`
-// ——**没有为拖拽另写一套上传通道**（流式落盘、重名 _1、文件名清洗都是现成的）。
-const DZ_MAX = 256 * 1024 * 1024;    // ⚠ 必须等于 dashboard.py 的 MAX_UPLOAD_BYTES
-const DZ_NOTIFY = 32 * 1024 * 1024;  // 超过这个体积先提醒一句（仍然照传）
-const DZ_KIND = {pdf:'PDF', docx:'Word(.docx)', pptx:'PPT(.pptx)', image:'图片',
-  text:'文本', legacy:'旧版 Office（.doc/.ppt/.xls）', unknown:'看板不认识的格式'};
-let DZ_LAST = '';      // 上一次上传的结论：刷新列表会重建 DOM，这里把它接回来
-let DZ_FLASH = false;  // 刷新后要把「批量入库」卡片标一下
-let DZ_BUSY = false;   // 一次只跑一批
+// ---------------- 资料上传 ----------------
+let DZ_BUSY = false;
 
-// 与后端 api_import_path 的 supported 判据逐字一致（只有 unknown 不支持；
-// 旧版 Office 会由入库管线自动转换）。
-function dzKindOk(kind){ return !!kind && kind !== 'unknown'; }
-
-function dzFlashBatch(){
-  const el = $('#batch-list') || $('#batch-progress');
-  const card = el ? el.closest('.card') : null;
-  if (!card) return;
-  card.classList.add('flash');
-  setTimeout(() => card.classList.remove('flash'), 3600);
-  card.scrollIntoView({behavior:'smooth', block:'center'});
+async function filesFromDrop(data){
+  const files = Array.from(data.files);
+  const entries = Array.from(data.items || [], item=>item.webkitGetAsEntry?.()).filter(Boolean);
+  if (!entries.some(entry=>entry.isDirectory)) return files;
+  const found = [];
+  async function collect(entry){
+    if (entry.isFile){
+      found.push(await new Promise((resolve,reject)=>entry.file(resolve,reject)));
+    } else if (entry.isDirectory){
+      const reader = entry.createReader();
+      for (;;){
+        const batch = await new Promise((resolve,reject)=>reader.readEntries(resolve,reject));
+        if (!batch.length) break;
+        for (const child of batch) await collect(child);
+      }
+    }
+  }
+  for (const entry of entries) await collect(entry);
+  return found;
 }
 
-function bindDropzone(){
+function sendDroppedFile(file, subject, folder, progress){
+  return new Promise((resolve,reject)=>{
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/upload?' + new URLSearchParams({subject,folder,file:file.name}));
+    xhr.setRequestHeader('Content-Type','application/octet-stream');
+    xhr.upload.onprogress = event=>progress(event.loaded);
+    xhr.onload = ()=>{
+      let result;
+      try { result = JSON.parse(xhr.responseText); } catch(_error){}
+      if (xhr.status >= 200 && xhr.status < 300 && result?.saved?.length) resolve(result.saved[0]);
+      else reject(new Error(result?.error || ('上传失败（HTTP ' + xhr.status + '）')));
+    };
+    xhr.onerror = xhr.onabort = ()=>reject(new Error('连接中断，请重试这个文件。'));
+    xhr.send(file);
+  });
+}
+
+function bindDropzone(subject){
   const zone = $('#dz');
-  if (!zone) return;
-  const log = $('#dz-log');
-  const state = $('#dz-state');
-  const pctEl = $('#dz-pct');
-  const bar = $('#dz-bar');
-  let depth = 0;       // dragenter/dragleave 会因子元素来回触发，用计数消抖
-  let lastHtml = '';
-
-  const say = (html, cls, keep) => {
-    const h = `<div class="dz-line ${cls || ''}">${html}</div>`;
-    if (log) log.insertAdjacentHTML('beforeend', h);
-    if (keep) lastHtml += h;
+  const folder = $('#im-sub'), path = $('#dz-folder'), picker = $('#dz-files'), pick = $('#dz-pick');
+  if (!DOCS_UPLOADS.has(subject)) DOCS_UPLOADS.set(subject, {folder:folder.value});
+  const upload = DOCS_UPLOADS.get(subject);
+  if (Array.from(folder.options).some(option=>option.value === upload.folder)) folder.value = upload.folder;
+  folder.onchange = ()=>{
+    upload.folder = folder.value;
+    path.textContent = folder.value;
   };
-  const setPct = (p, text) => {
-    if (bar) bar.style.width = p + '%';
-    if (pctEl) pctEl.textContent = text === undefined ? (p ? p + '%' : '') : text;
-  };
+  folder.onchange();
+  const state = $('#dz-state'), log = $('#dz-log'), bar = $('#dz-bar'), pct = $('#dz-pct');
+  if (upload.receipt) log.innerHTML = upload.receipt;
+  const onPage = ()=>zone.isConnected && CURRENT === 'docs' && DOCS_TAB === 'main' && SUBJ.cur === subject;
+  const hasFiles = event=>Array.from(event.dataTransfer?.types || []).includes('Files');
 
-  if (DZ_LAST && log) log.insertAdjacentHTML('beforeend', DZ_LAST);  // 上次的结论
-  if (DZ_FLASH){ DZ_FLASH = false; setTimeout(dzFlashBatch, 80); }
-
-  // ★ dragover / dragenter **必须** preventDefault：不拦的话浏览器把拖进来的
-  //   文件当成"导航目标"直接打开，当前页面（连同填了一半的输入框）被顶掉。
-  ['dragenter','dragover','dragleave','drop'].forEach(t =>
-    zone.addEventListener(t, e => { e.preventDefault(); e.stopPropagation(); }));
-  zone.addEventListener('dragenter', () => { depth++; zone.classList.add('on'); });
-  zone.addEventListener('dragover',  () => zone.classList.add('on'));
-  zone.addEventListener('dragleave', () => {
-    if (--depth <= 0){ depth = 0; zone.classList.remove('on'); }
-  });
-  zone.addEventListener('drop', e => {
-    depth = 0; zone.classList.remove('on');
-    dzHandle(e.dataTransfer);
-  });
-
-  // 拖到区域**外**松手也不许浏览器把文件打开。**只装一次**：
-  // go('docs') 每次刷新都会重建拖放区，若在这里无脑 addEventListener，
-  // 切几次页就会攒下一串监听器、一次拖放弹好几个提示。
   if (!window.__dzWinBound){
     window.__dzWinBound = true;
-    window.addEventListener('dragover', e => { if ($('#dz')) e.preventDefault(); });
-    window.addEventListener('drop', e => {
-      const z = $('#dz');
-      if (!z || z.contains(e.target)) return;
-      e.preventDefault();
-      toast('请把文件拖到「拖拽入库」那个虚线框里，页面其它位置不接收文件');
+    window.addEventListener('dragover', event=>{
+      if ($('#dz') && hasFiles(event)) event.preventDefault();
+    });
+    window.addEventListener('drop', event=>{
+      if ($('#dz') && hasFiles(event)) event.preventDefault();
     });
   }
-
-  async function dzHandle(dt){
-    if (!dt) return;
-    if (DZ_BUSY) return toast('上一批还在上传，等它结束再拖');
-    const files = Array.from(dt.files || []);
-
-    if (!files.length){
-      // 拖文件夹时 dataTransfer.files 是空的，但 items 里的 entry.isDirectory
-      // 看得出来——两种"空"要给不同的话，不能只说一句"没有文件"。
-      let dir = false;
-      try {
-        dir = Array.from(dt.items || []).some(it => it.kind === 'file' &&
-          it.webkitGetAsEntry && (it.webkitGetAsEntry() || {}).isDirectory);
-      } catch(_){}
-      return say(dir
-        ? '拖进来的是<b>文件夹</b>。看板这一版不收文件夹（浏览器不把目录树交给网页）。'
-          + '请把文件夹路径粘到上面「方式一」的输入框——那条路整目录导入，没有大小限制。'
-        : '没有拿到文件。若拖的是网页里的图片或链接，请先「另存为」到本机再拖；'
-          + '若拖的是文件夹，请改用上面「方式一」粘路径。', 'bad', true);
+  zone.ondragover = event=>{
+    if (hasFiles(event)){
+      event.preventDefault();
+      zone.classList.add('on');
     }
+  };
+  zone.ondragleave = event=>{
+    if (!zone.contains(event.relatedTarget)) zone.classList.remove('on');
+  };
+  zone.ondrop = event=>{
+    event.preventDefault();
+    zone.classList.remove('on');
+    if (hasFiles(event)) uploadFiles(()=>filesFromDrop(event.dataTransfer));
+  };
+  pick.onclick = ()=>picker.click();
+  picker.onchange = ()=>{
+    const files = Array.from(picker.files);
+    picker.value = '';
+    uploadFiles(()=>files);
+  };
 
-    // 前端先分流：后端也会拦（Content-Length 超限直接 400），但在这里拦能
-    // **指名道姓**地说出是哪个文件、有多大、下一步该走哪条路。
-    const over = files.filter(f => f.size > DZ_MAX);
-    const ok = files.filter(f => f.size <= DZ_MAX);
-    if (over.length) say(`<b>${over.length} 个文件超过单次上传上限 `
-      + `${fmtSize(DZ_MAX)}</b>，没有上传：`
-      + over.map(f => `${esc(f.name)}（${fmtSize(f.size)}）`).join('、')
-      + '。请改用上面的「方式一」把它的路径粘进去——那条路直接读磁盘，不看体积。',
-      'bad', true);
-    if (!ok.length){ DZ_LAST = lastHtml; return; }
-
-    const sub = ($('#im-sub') && $('#im-sub').value.trim()) || '';
-    const where = 'raw\\' + (sub ? sub + '\\' : '');
-    const total = ok.reduce((a, f) => a + f.size, 0);
-    const big = ok.filter(f => f.size > DZ_NOTIFY);
-    if (big.length) say(`${big.length} 个文件偏大（${big.map(f => fmtSize(f.size)).join('、')}），`
-      + '上传可能很慢、也可能被浏览器掐断；真失败了就改用「方式一」。', 'warn', true);
-
-    const fd = new FormData();
-    // ★ folder 必须**排在文件之前**：后端是边收边落盘的流式解析，遇到第一个
-    //   文件时才去解析目标目录（见 dashboard.py 的 _parse_multipart_stream）。
-    //   顺序反了，文件就落到 raw 根目录而不是子文件夹里。
-    fd.append('folder', sub);
-    ok.forEach(f => fd.append('files', f, f.name));
-
+  async function uploadFiles(getFiles){
+    if (DZ_BUSY) return toast('上一批文件仍在上传');
+    const destination = folder.value;
+    const auto = $('#dz-auto')?.checked;
     DZ_BUSY = true;
-    setPct(0, '0%');
-    if (state) state.textContent = `正在上传 ${ok.length} 个文件（${fmtSize(total)}）…`;
-    say(`开始上传 ${ok.length} 个文件（共 ${fmtSize(total)}）到 <kbd>${esc(where)}</kbd>…`,
-        'run', true);
-
-    let r = null, err = '';
-    const t0 = Date.now();
+    folder.disabled = pick.disabled = true;
+    const saved = [], errors = [];
+    log.innerHTML = '';
+    state.textContent = '准备上传…';
+    bar.style.width = '0%';
+    pct.textContent = '';
     try {
-      r = await new Promise((resolve, reject) => {
-        const xhr = new XMLHttpRequest();
-        xhr.open('POST', '/api/upload');
-        // ⚠ 刻意不设 Content-Type：boundary 由浏览器生成，手写会把它弄丢，
-        //   后端解析必然失败。也刻意不设 timeout：几百 MB 可能传很久，
-        //   超时反而误杀；连接层真失败会走 onerror。
-        xhr.upload.onprogress = e => {
-          if (e.lengthComputable) setPct(Math.round(e.loaded * 100 / e.total));
-        };
-        xhr.onload = () => {
-          let j = null;
-          try { j = JSON.parse(xhr.responseText || 'null'); } catch(_){}
-          if (xhr.status >= 200 && xhr.status < 300 && j && !j.error) resolve(j);
-          else reject(new Error((j && j.error) || ('HTTP ' + xhr.status)));
-        };
-        // 几百 MB 撞上浏览器/连接层限制时拿到的是**没有响应**的失败（用户实测
-        // 645MB 就是这样，本机服务端根本没收到请求）。这里不能只回一句"失败"，
-        // 要告诉人下一步走哪条路。
-        xhr.onerror = () => reject(new Error(
-          '浏览器没能把文件传出去（连接层失败，看板服务端通常根本没收到）。'
-          + '单个文件太大时会这样——请改用上面的「方式一」粘贴路径导入。'));
-        xhr.send(fd);
-      });
-    } catch(e){ err = e.message || String(e); }
-    DZ_BUSY = false;
-
-    if (err){
-      setPct(0, '');
-      if (state) state.textContent = '上传失败';
-      say(`<b>上传失败</b>：${esc(err)}`, 'bad', true);
-      DZ_LAST = lastHtml;
-      toast('上传失败：' + err);
-      return;
-    }
-
-    const rows = r.saved || [];
-    const bad = rows.filter(s => !dzKindOk(s.kind));
-    const renamed = rows.filter(s => s.renamed);
-    const pend = rows.length - bad.length;
-    const secs = ((Date.now() - t0) / 1000).toFixed(1);
-    setPct(100, '');
-    if (state) state.textContent = '上传完成';
-    say(`<b>已放进 ${esc(where)}</b>：${rows.length} 个文件，共 ${fmtSize(total)}，`
-      + `用时 ${secs} 秒。`, 'ok', true);
-    if (renamed.length) say(`${renamed.length} 个文件在 raw\\ 里已有同名，按现有规则`
-      + `自动改名（加 _1 等），<b>没有覆盖</b>已有文件：`
-      + renamed.map(s => esc(s.name)).join('、') + '。', '', true);
-    if (bad.length) say(`${bad.length} 个文件格式不入库管线：`
-      + bad.map(s => `${esc(s.name)}（${esc(DZ_KIND[s.kind] || s.kind)}）`).join('、')
-      + '。可入库的是 PDF / Word(.docx) / PPT(.pptx) / 图片 / 文本；'
-      + '旧版 `.doc/.ppt/.xls` 也可以直接拖，入库时会用本机 Office 自动转换'
-      + '（转换需要几秒到几十秒，源文件保留）。'
-      + '这些文件仍然留在 raw\\ 里，只是不会进入入库队列。', 'bad', true);
-
-    const auto = $('#dz-auto') && $('#dz-auto').checked;
-    if (pend){
-      say(`本次有 <b>${pend} 个待入库</b>：文件已经放进 raw\\，<b>没有自动入库</b>`
-        + `——入库要识图（约 25 秒/页且按页计费）。请到下面的「批量入库」勾选后开始。`,
-        'warn', true);
-      toast(`已上传 ${rows.length} 个文件，${pend} 个待入库（未自动入库）`);
-      DZ_FLASH = true;
-      setTimeout(dzFlashBatch, 2500);   // 等下面刷新完再标，位置才对得上
-      if (auto){
-        say('已勾选「上传后立即入库」：接着跑入库。它会把 raw\\ 里'
-          + '<b>全部待入库文件</b>一起入（含之前遗留的），识图按页计费。', 'warn', true);
-        setTimeout(() => reindex(null), 1200);
+      const files = await getFiles();
+      if (!files.length){
+        state.textContent = '没有可上传的文件';
+        return;
       }
-    } else {
-      toast(`已上传 ${rows.length} 个文件，其中没有可入库的格式`);
+      const total = files.reduce((sum,file)=>sum+file.size,0);
+      let processed = 0;
+      for (const [index,file] of files.entries()){
+        if (SUBJ.cur !== subject) break;
+        state.textContent = '正在上传 ' + (index+1) + '/' + files.length + ' · ' + file.name;
+        try {
+          saved.push(await sendDroppedFile(file,subject,destination,loaded=>{
+            const value = total ? Math.floor((processed+loaded)*100/total) : 0;
+            bar.style.width = pct.textContent = value + '%';
+          }));
+        } catch(error){
+          errors.push(file.name + '：' + error.message);
+        }
+        processed += file.size;
+      }
+      state.textContent = errors.length ? '上传有失败项' : '上传完成';
+      if (saved.length && !errors.length) bar.style.width = pct.textContent = '100%';
+      upload.receipt = (saved.length ? '<div class="dz-line ok">已上传 ' + saved.length +
+        ' 个文件到 <strong>' + esc(destination) + '</strong></div>' : '') +
+        saved.filter(item=>item.renamed).map(item=>'<div class="dz-line">同名文件已另存为 ' + esc(item.name) + '</div>').join('') +
+        errors.map(error=>'<div class="dz-line bad">' + esc(error) + '</div>').join('');
+      log.innerHTML = upload.receipt;
+      if (saved.length && onPage()){
+        await go('docs');
+        const paths = saved.filter(item=>item.kind !== 'unknown').map(item=>item.rel);
+        if (auto && paths.length && CURRENT === 'docs' && SUBJ.cur === subject){
+          if (/^(教材|考试资料)(\/|$)/.test(destination)) await tbIngest(paths);
+          else await reindex(paths);
+        }
+      }
+    } catch(error){
+      state.textContent = '上传失败';
+      if (onPage()) toast(error.message);
+    } finally {
+      DZ_BUSY = false;
+      folder.disabled = pick.disabled = false;
     }
-    DZ_LAST = lastHtml;
-    // 刷新一次：顶部的「N 个待入库」角标、raw\\ 文件列表、批量入库候选都要跟上。
-    // 延后 2.6 秒是为了让人先看清上面这几行结论。
-    setTimeout(() => { if ($('#dz')) go('docs'); }, 2600);
   }
 }
+
 
 // ---- 入库进度条 ----
 //
@@ -616,28 +499,22 @@ function watchProgress(){
 //
 // 人已拍板"一条龙、不用问我"，所以这里**没有**确认步骤。省下的那点交互，
 // 用"把识别到的章列出来"（tbRender）补回去——事后能核对，才敢不问。
-async function tbIngest(){
-  const el = $('#tb-src');
-  const src = (el && el.value || '').trim();
-  if (!src) return toast('请先填教材文件或文件夹的本机路径');
-  const cb = $('#tb-force');
-  const force = !!(cb && cb.checked);
-  const btn = $('#tb-go');
-  if (btn){ btn.disabled = true; btn.textContent = '教材入库中…'; }
+async function tbIngest(selectedPath, force=false){
+  const paths = Array.isArray(selectedPath) ? selectedPath : [selectedPath];
+  if (!paths.length || !paths.every(Boolean)) return;
+  if (force && !await confirmBox('重新按章入库？', '重建切块后，旧出处可能失效。')) return;
   watchProgress();   // 请求会一直挂着（几百页教材要一两个小时），先开轮询
-  toast('教材入库中：拷进 raw 的教材目录 → 本地 OCR → 按章切块。'
-        + '长任务，请别关看板…');
+  toast('正在按章入库…');
   try {
     const r = await api('/api/ingest/textbook', {method:'POST',
       headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({src, force})});
+      body: JSON.stringify({paths, force})});
     toast(r.error || r.summary || '教材入库完成');
     await go('docs');      // 先刷页面（顺带刷新列表），再把回执渲染回去
     tbRender(r);
   } catch(e){
     toast('教材入库失败：' + e.message);
   } finally {
-    if (btn){ btn.disabled = false; btn.textContent = '选择教材并入库'; }
     pollProgress();
   }
 }
@@ -704,7 +581,7 @@ async function reindex(rel, force, noFigures){
     : '正在入库全部待处理文件，可能要几分钟到几小时…');
   try {
     const body = {force: !!force, auto_kp: autoKp};
-    if (rel) body.paths = [rel];
+    if (rel) body.paths = Array.isArray(rel) ? rel : [rel];
     if (noFigures) body.no_figures = true;
     const r = await api('/api/ingest', {method:'POST',
       headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)});

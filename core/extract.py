@@ -438,7 +438,7 @@ def extract_pdf(path: Path) -> ExtractResult:
     return res
 
 
-def ocr_pdf_pages(path: Path, pages: list[int], dpi: int | None = None) -> ExtractResult:
+def ocr_pdf_pages(path: Path, pages: list[int], dpi: int | None = None, *, engine=None) -> ExtractResult:
     """对指定页做 OCR。依赖 rapidocr-onnxruntime；未安装则返回带警告的空结果。
 
     dpi 默认取 config.OCR_DPI。这个参数直接决定整本书的处理时长
@@ -467,7 +467,8 @@ def ocr_pdf_pages(path: Path, pages: list[int], dpi: int | None = None) -> Extra
         except ImportError:
             _need("fitz")
 
-    engine = _get_ocr()
+    if engine is None:
+        engine = _get_ocr()
     if engine is None:
         res.warnings.append(
             "未安装 rapidocr-onnxruntime，跳过 OCR。"

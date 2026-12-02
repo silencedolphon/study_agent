@@ -10,15 +10,10 @@ let KP_PAGE_SUBJECT = '';
 async function viewKps(){
   if (!SUBJ.loaded) await subjLoad();
   const pageSubject = SUBJ.loaded ? SUBJ.cur : '';
-  const {knowledge_points: kps} = await api('/api/kps');
-  if (!pageSubject || SUBJ.cur !== pageSubject) return;
+  const [{knowledge_points: kps},coach] = await Promise.all([api('/api/kps'),api('/api/study-coach/library?kind=lecture')]);
+  if (!pageSubject || SUBJ.cur !== pageSubject || CURRENT !== 'kps') return;
+  if (KP_PAGE_SUBJECT !== pageSubject) COACH_MAP.chapter = '';
   KP_PAGE_SUBJECT = pageSubject;
-  if (!kps.length){
-    $('#view').innerHTML = `${mindmapCard()}
-      ${kpBuildCard()}
-      ${termsCard()}`;
-    bindKpBuild(); mountTerms(); mountMindmap(); return;
-  }
   const rows = kps.map(k => {
     const cls = k.mastery>=.75?'ok':(k.mastery>=.4?'warn':'bad');
     return `<tr><td><input type="checkbox" class="kp-del-ck" value="${k.id}" aria-label="选择 ${esc(k.name)}"></td>
@@ -30,18 +25,22 @@ async function viewKps(){
       <td class="small muted">${k.due_at?fmtTime(k.due_at):'未排期'}</td>
     </tr>`;}).join('');
   $('#view').innerHTML = `
-    ${mindmapCard()}
-    ${kpBuildCard()}
-    ${termsCard()}
-    <div class="card">
+    ${coach.enabled ? coachMapCard() : mindmapCard() + kpBuildCard()}
+    ${termsCard(coach.enabled)}
+    ${kps.length ? `<div class="card">
       <h2>知识点 · ${kps.length} 个</h2>
       <div class="row"><label><input type="checkbox" onchange="document.querySelectorAll('.kp-del-ck').forEach(c=>c.checked=this.checked)"> 全选</label>
       <button class="ghost" onclick="deleteSelectedKnowledge()">删除所选知识点</button></div>
       <table><thead><tr><th>选择</th><th>知识点</th><th>掌握度</th><th>下次复习</th></tr></thead><tbody>${rows}</tbody></table>
-    </div>`;
-  bindKpBuild();
-  mountTerms();
-  mountMindmap();
+    </div>` : ''}`;
+  if (coach.enabled){
+    mountCoachTerms();
+    mountCoachMapList(coach.outputs);
+  } else {
+    bindKpBuild();
+    mountTerms();
+    mountMindmap();
+  }
 }
 
 async function deleteSelectedKnowledge(){
@@ -596,15 +595,15 @@ function termsFilterSaveThreshold(value){
   catch(e){ /* 浏览器禁用本地存储时仍可在当前页面筛选 */ }
 }
 
-function termsCard(){
+function termsCard(coach=false){
   return `<div class="card" style="margin-top:14px">
     <h2>名词解释</h2>
-    <div class="small muted" style="margin-bottom:10px">选择课件，查看其中的重点名词。</div>
+    <div class="small muted" style="margin-bottom:10px">${coach ? '选择章节，查看操作台生成的名词解释。' : '选择课件，查看其中的重点名词。'}</div>
     <div class="row" style="margin-bottom:10px">
       <select id="term-doc" style="flex:1;min-width:260px"></select>
       <button class="text-btn" id="term-unfold">展开</button>
     </div>
-    <div class="row" style="gap:8px;flex-wrap:wrap;margin-bottom:8px">
+    ${coach ? '' : `<div class="row" style="gap:8px;flex-wrap:wrap;margin-bottom:8px">
       <button class="ghost" id="term-add">增加名词</button>
       <button class="ghost" id="term-import" disabled>导入外部名词资料</button>
       <input id="term-import-files" type="file" multiple hidden
@@ -613,7 +612,7 @@ function termsCard(){
     <div id="term-external-info" class="small muted" style="margin:6px 0"></div>
     <div id="term-external-status" class="small muted" style="margin:6px 0"></div>
     <div id="term-kp-filter" class="small muted" style="margin:8px 0 12px"></div>
-    <div id="term-preview" class="small muted" style="margin:8px 0"></div>
+    <div id="term-preview" class="small muted" style="margin:8px 0"></div>`}
     <div id="term-box"><div class="small muted">加载中…</div></div>
   </div>`;
 }
@@ -1022,7 +1021,7 @@ function mindmapCard(){
     <!-- 卡 C-0052：右下角「AI答疑」按钮。刻意放在 #mm-box **外面**——
          mountMindmap 每次进页签都会重写 #mm-box 的内容，放里面会被连根换掉。
          卡 C-0061：「录入遗忘曲线」同理，放在「AI答疑」**左边**（同一行、同款 .act）。 -->
-    <div class="row" style="margin-top:12px;justify-content:flex-end">
+    <div class="row" id="mm-deck-actions" style="margin-top:12px;justify-content:flex-end">
       <span class="small muted" id="mm-enroll-hint"></span>
       <button class="ghost" id="mm-enroll">加入复习日历</button>
       <button class="ghost" id="mm-ai">课件问答</button>
@@ -1041,6 +1040,7 @@ async function mountMindmap(){
     return;
   }
   const box = $('#mm-box'); if (!box) return;
+  const deckActions = $('#mm-deck-actions');
   // 卡 C-0052：「AI答疑」按钮的接线放在**早退之前**——没课件时点它也要给一句
   // 明白话（"先选一份课件"），而不是点了没反应。onclick 是赋值，重复进页签不会叠加。
   const aiBtn = $('#mm-ai');
@@ -1051,7 +1051,10 @@ async function mountMindmap(){
   let docs = [];
   try { docs = (await api('/api/mindmap')).documents || []; }
   catch(e){ box.innerHTML = `<div class="empty">课件清单读取失败：${esc(e.message)}</div>`; return; }
+  if (!box.isConnected) return;
+  deckActions.hidden = !docs.length;
   if (!docs.length){
+    deckActions.hidden = true;
     box.innerHTML = `<div class="empty">知识库里还没有课件。<br>
       <span class="small">先去「资料」页添加并入库课件。</span></div>`;
     return;
@@ -1062,16 +1065,14 @@ async function mountMindmap(){
   const pend = MINDMAP.pendingDoc;
   MINDMAP.pendingDoc = 0;
   if (pend && docs.some(d => d.doc_id === pend)) MINDMAP.docId = pend;
-  else if (!docs.some(d => d.doc_id === MINDMAP.docId)) MINDMAP.docId = docs[0].doc_id;
-  mmEnrollPaint(docs.find(d => d.doc_id === MINDMAP.docId));
+  else if (!docs.some(d => d.doc_id === MINDMAP.docId)) MINDMAP.docId = docs[0]?.doc_id || 0;
   // 下拉项里那份摘要按**产物状态**说：有 v2 产物才谈页数/节点数，
   // 否则写"未整理 / 旧格式，需重新整理"——显示"0 页 / 0 节点"会让人以为课件空了。
   const mmOpt = d => {
     const tail = d.artifact_state === 'v2'
       ? ` · 已整理`
       : (d.artifact_state === 'legacy' ? ' · 旧格式，需重新整理' : ' · 未整理');
-    return `<option value="${d.doc_id}" ${
-      d.doc_id===MINDMAP.docId?'selected':''}>${esc(d.title)}${tail}${
+    return `<option value="${d.doc_id}" ${d.doc_id===MINDMAP.docId?'selected':''}>${esc(d.title)}${tail}${
       d.in_library?'':'（已不在库）'}</option>`;
   };
   box.innerHTML = `
@@ -1084,7 +1085,7 @@ async function mountMindmap(){
         <span class="mm-tree-toggle-icon" aria-hidden="true">⌄</span>
         <span class="mm-tree-toggle-label">展开导图</span>
       </button>
-      <details class="row-actions"><summary aria-label="重命名资料或导图" title="重命名">⋯</summary>
+      <details class="row-actions" id="mm-rename"><summary aria-label="重命名资料或导图" title="重命名">⋯</summary>
         <div class="row-actions-menu">
           <button class="ghost" id="mm-ren-deck" title="更改资料标题">修改资料标题</button>
           <button class="ghost" id="mm-ren-art" title="更改思维导图标题">修改导图标题</button>
@@ -1104,20 +1105,22 @@ async function mountMindmap(){
     if (!MINDMAP.docId) return toast('先在上面选一份课件');
     renameArtifactTitle(MINDMAP.docId, '');
   };
-  $('#mm-doc').onchange = e => {
-    MINDMAP.docId = parseInt(e.target.value) || 0;
-    MINDMAP.open = {};   // 换了文档，旧的展开状态没有意义
-    mmEnrollPaint(docs.find(d => d.doc_id === MINDMAP.docId));   // 卡 C-0061
-    loadMindmapTree();
-  };
+  const selector = $('#mm-doc');
   const treeToggle = $('#mm-tree-toggle');
   if (treeToggle) treeToggle.onclick = () => {
     const nodes = [...document.querySelectorAll('#mm-tree details.mmd')];
     if (!nodes.length) return;
     mmToggleAll(!nodes.every(d => d.open));
   };
-  mmSyncTreeToggle();
-  await loadMindmapTree();
+  selector.onchange = () => {
+    const id = Number(selector.value);
+    if (id !== MINDMAP.docId) MINDMAP.open = {};
+    MINDMAP.docId = id;
+    mmEnrollPaint(docs.find(d=>d.doc_id===id));
+    mmSyncTreeToggle();
+    return loadMindmapTree();
+  };
+  await selector.onchange();
 }
 
 function setMindmapMode(mode){
@@ -1189,11 +1192,13 @@ async function deckEnrollClick(){
 
 async function loadMindmapTree(){
   const t = $('#mm-tree'); if (!t) return;
+  const docId = MINDMAP.docId;
   t.innerHTML = '<div class="small muted">加载中…</div>';
   mmSyncTreeToggle();
   let d;
-  try { d = await api('/api/mindmap?doc_id=' + MINDMAP.docId); }
+  try { d = await api('/api/mindmap?doc_id=' + docId); }
   catch(e){ t.innerHTML = `<div class="empty">读取失败：${esc(e.message)}</div>`; return; }
+  if (!t.isConnected || t.hidden || docId !== MINDMAP.docId) return;
   if (!d.has_structure){
     // 卡 C-0050：页签只有**整理产物**一个数据源。"没有"分三种，后端
     // `artifact_message` 已经把每种"下一步做什么"写好了，这里只补一个徽标与
@@ -1358,9 +1363,14 @@ async function mmWaitFor(fn, ms){
 
 async function mmJumpToKp(docId, kpId, label){
   closeModal();
+  if (/^coach-[a-f0-9]{32}$/.test(String(kpId || ''))){
+    if (CURRENT !== 'kps') await go('kps');
+    return openCoachReader('', 'lecture', kpId, docId).catch(error=>toast(error.message));
+  }
   MINDMAP.mode = 'courseware';
   if (CURRENT !== 'kps') await go('kps');
-  else setMindmapMode('courseware');
+  if ($('#mm-box[data-coach-map]')) return mmOpenKp(kpId, label || kpId, null, false, docId);
+  if (MINDMAP.mode !== 'courseware' || $('#mm-course-panel')?.hidden) setMindmapMode('courseware');
   if (!await mmWaitFor(() => $('#mm-doc'))){
     toast('知识点页签还没挂上，稍后再试');
     return;

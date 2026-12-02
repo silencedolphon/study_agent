@@ -629,7 +629,7 @@ async function mmNoteSave(d){
     // 见 api_summary_kp 的 note_count）。
     const nc = $('#mmkp-notecount');
     const mn = nc ? /已绑定 (\d+) 条笔记/.exec(nc.textContent || '') : null;
-    if (nc && mn) {
+    if (nc && mn && evPopEl().dataset.kp === d.kp_id) {
       nc.textContent = `已绑定 ${parseInt(mn[1], 10) + 1} 条笔记 · 点【查看笔记】展开`;
     }
   } catch(e){
@@ -654,9 +654,11 @@ async function mmNoteList(d){
     r = await api('/api/notes/by_kp?kp_id=' + encodeURIComponent(d.kp_id || '') +
                   '&doc_id=' + (d.doc_id || 0));
   } catch(e){
+    if (!box.isConnected || box.hidden || evPopEl().dataset.kp !== d.kp_id) return;
     box.innerHTML = `<div class="small muted">读取失败：${esc(e.message)}</div>`;
     mmNotePlace(); return;
   }
+  if (!box.isConnected || box.hidden || evPopEl().dataset.kp !== d.kp_id) return;
   const notes = (r && r.notes) || [];
   if (!notes.length){
     box.innerHTML = `<div class="lkpsub" style="margin-top:0">这条知识点的笔记</div>
@@ -701,9 +703,11 @@ async function mmNoteEditOpen(d, n){
   try {
     r = await api('/api/note?name=' + encodeURIComponent(n.file || ''));
   } catch(e){
+    if (!box.isConnected || box.hidden || evPopEl().dataset.kp !== d.kp_id) return;
     box.innerHTML = `<div class="small muted">读取失败：${esc(e.message)}</div>`;
     mmNotePlace(); return;
   }
+  if (!box.isConnected || box.hidden || evPopEl().dataset.kp !== d.kp_id) return;
   if (r.error){
     box.innerHTML = `<div class="small muted">读取失败：${esc(r.error)}</div>`;
     mmNotePlace(); return;
@@ -748,6 +752,7 @@ async function mmNoteUpdate(d, n, mtime){
       headers:{'Content-Type':'application/json'},
       body: JSON.stringify({file: n.file, body, mtime})});
     if (r.error) throw new Error(r.error);
+    if (!box?.isConnected || evPopEl().dataset.kp !== d.kp_id) return;
     if (box){ box.hidden = true; box.innerHTML = ''; }
     toast('笔记已更新：' + (r.file || n.file));
     // 卡 C-0056 的写法：底部「已绑定 N 条笔记」就地同上限同步（编辑不改条数，

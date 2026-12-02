@@ -19,6 +19,26 @@
 >
 > 三步上手就在下面 —— [跳到「三步上手」](#三步上手)。
 
+### 本机操作台与教务课表
+
+通过 `看板.cmd` 或 `dashboard.cmd` 打开本机 8757。操作台使用 DeepSeek Harness 读取当前学科的资料，
+按章节执行课件精讲、重点名词、摘题、考点聚焦和自测。课件和考试资料可按分类上传后保留原件，教材按章入库。
+知识点页可以阅读已生成的精讲和名词，题库按章节和题型展示摘出的题目。
+
+操作台需要 Node.js 24.9 或更高版本和官方 DeepSeek API 密钥。安装 Node.js 后，在项目根目录运行：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\study_console\install.ps1
+```
+
+运行时安装在 `_work/dsh-runtime`。完成后在看板设置中填入密钥。若需开启本地保真 OCR，
+将 `STUDY_LOCAL_MINERU_HOME` 指向已配置的 MinerU 运行目录，其中应包含 `mineru-venv`
+和指向本地模型的 `mineru-config.yaml`。旧版 Office 转换与课件逐页预览沿用本机 Office 能力。
+
+总览可以新建和编辑课程。若需从学校教务系统导入课表，在 `.env` 中把
+`STUDY_TIMETABLE_PIPELINE` 设为原 timetable-pipeline 的目录，该目录应包含 `timetable/cli.py`。
+可在总览提交教务 HAR / JSON，也可在操作台按原 CLI 流程处理本地会话文件，预览后导入。
+
 ### Render 测试部署
 
 Root Directory 留空，Build Command 设置为：
@@ -39,6 +59,7 @@ python tools/start_with_seed.py --host 0.0.0.0 --port "$PORT" --no-open
 修改前，请先确认服务端访问控制已启用；Linux 环境下旧版 Office 与 PowerPoint 整页
 渲染仍受限制。完整线上功能还涉及依赖、模型、安全和持久化验证；未完成安全改造前
 不要在公开服务中配置真实 API 密钥。现有资料与第三方材料各自的许可不因软件下载而改变。
+操作台及修改课表的接口面向本机回环地址。公开部署沿用网页学习功能。
 
 ---
 
@@ -53,7 +74,7 @@ python tools/start_with_seed.py --host 0.0.0.0 --port "$PORT" --no-open
 | **错题本** | 登记错题、按错因归类、与相关知识点联动 |
 | **笔记** | 把结论回写成 markdown 文件；下次直接读回，抗上下文刷新 |
 | **多学科** | 不同科目各用一套独立的库（资料、知识点、复习记录互不干扰） |
-| **看板** | 上面这些都在浏览器里点，默认地址 `http://127.0.0.1:8756/`，只监听本机 |
+| **看板** | 上面这些都在浏览器里点，双击启动器默认打开 `http://127.0.0.1:8757/` |
 
 三条设计取舍，先说清楚：
 
@@ -76,7 +97,8 @@ python tools/start_with_seed.py --host 0.0.0.0 --port "$PORT" --no-open
 | 磁盘空间 | 约 1 GB：依赖约 360 MB + 本地嵌入模型约 114 MB + 你自己的资料 |
 | 网络 | 安装依赖和模型、首次下载预置资料及使用 AI 功能时需要。已有本地资料的基础检索可离线使用。 |
 | Microsoft Office | **可选**。只有把 **PPTX 渲染成整页图片**（供识图用）时才需要本机装了 PowerPoint。没装也能正常入库和检索，只是 pptx 缺整页图，看板会给出明确提示与两条替代路径（见[已知限制](#已知限制必读)） |
-| 不需要 | 独立显卡、Docker、Node.js、数据库服务、任何云账号 |
+| Node.js | 使用本机操作台时需要 24.9 或更高版本 |
+| 不需要 | Docker、独立数据库服务 |
 
 ---
 

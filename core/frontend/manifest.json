@@ -14,6 +14,7 @@
     "51_knowledge_popup.js",
     "52_textbook_knowledge.js",
     "53_knowledge_links.js",
+    "54_study_coach.js",
     "60_mistakes.js",
     "70_preview.js",
     "80_notes_search_ingest.js",
@@ -21,6 +22,7 @@
     "95_settings.js",
     "96_guide.js",
     "97_question_bank.js",
+    "98_console.js",
     "99_share.js"
   ]
 }

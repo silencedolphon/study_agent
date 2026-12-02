@@ -44,6 +44,7 @@ const ctx = {console, calls:[], SUBJ:{cur:'course-a'},
 const node = {dataset:{k:'0'}, closest:()=>null};
 const box = {innerHTML:'',querySelectorAll:s=>s==='details.mmd'?[]:(s==='.mmname'?[node]:[])};
 ctx.$ = s => s==='#rv-selftest-map' ? box : null;
+ctx.mdInline = ctx.esc;
 vm.createContext(ctx);
 const maps = fs.readFileSync('core/frontend/50_knowledge.js','utf8');
 vm.runInContext(maps.slice(maps.indexOf('function mmNodes('),maps.indexOf('function bindMindmapTree(')),ctx);

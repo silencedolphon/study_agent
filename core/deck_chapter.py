@@ -102,11 +102,9 @@ def chapter_has_courseware_terms(conn, book_id, chapter, *, log_dir=None) -> dic
         term_path = (Path(log_dir or config.LOG_DIR) / "knowledge"
                      / (str(deck_id) + kp_build.TERMS_SUFFIX))
         artifact = terms_store.read(term_path)
-        if any(str(row.get("term") or "").strip() for row in artifact.get("terms", [])):
+        if artifact.get("terms"):
             return {"exists": True, "doc_id": deck_id,
                     "title": str(deck.get("title") or "")}
-        if artifact["meta"].get("terms_override"):
-            continue
         legacy_path = (Path(log_dir or config.LOG_DIR) / "knowledge"
                        / (str(deck_id) + kp_build.KP_SUFFIX))
         legacy = kp_build._load_prev(legacy_path)

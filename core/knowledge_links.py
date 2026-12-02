@@ -17,7 +17,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import embed
+from . import embed, study_coach
 
 _SUFFIX = "-末级知识点总结.json"
 _MAX_CACHE = 2
@@ -56,11 +56,15 @@ def _database_signature(db_path: Path):
     conn = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=10)
     try:
         conn.execute("BEGIN")
-        for sql in (
+        queries = [
             "SELECT id, title, role, status FROM documents ORDER BY id",
             "SELECT c.id, c.doc_id, c.source_ref, c.text FROM chunks c "
             "JOIN documents d ON d.id=c.doc_id WHERE d.role='courseware' ORDER BY c.id",
-        ):
+        ]
+        if study_coach.db_has_outputs(conn):
+            queries.append("SELECT o.document_id,o.updated_at,d.content_hash FROM study_coach_outputs o "
+                           "JOIN documents d ON d.id=o.document_id WHERE o.kind='lecture' ORDER BY o.document_id")
+        for sql in queries:
             for row in conn.execute(sql):
                 for value in row:
                     blob = str(value if value is not None else "").encode("utf-8")
@@ -182,7 +186,38 @@ def _load_records(conn, log_dir: Path, readable_versions):
                 "insufficient": bool(point.get("insufficient")),
                 "text": text, "tokens": _tokens(text),
             })
+    if study_coach.db_has_outputs(conn):
+        records.extend(_load_lectures(conn))
     return records
+
+
+def _load_lectures(conn):
+    result = []
+    for row in conn.execute("SELECT o.*,d.status FROM study_coach_outputs o JOIN documents d ON d.id=o.document_id "
+                            "WHERE o.kind='lecture' ORDER BY o.document_id"):
+        chapter, _, _ = row["chapter"].partition(":")
+        if not chapter.isdigit():
+            continue
+        doc_id = row["document_id"]
+        seen = set()
+        for section in json.loads(row["payload"]):
+            if section.get("section_kind") in ("terms","exam") or not section.get("body", "").strip():
+                continue
+            point_id = study_coach.point_id(section)
+            if point_id in seen:
+                continue
+            seen.add(point_id)
+            slide = section.get("slide") or {}
+            refs = _safe_sources([ref for ref in section.get("refs", []) if ref.get("source") == "book"])
+            record = {"doc_id": doc_id, "kp_id": point_id, "doc_title": row["title"], "doc_status": row["status"],
+                      "name": section["title"], "summary": section["body"][:2600],
+                      "node_path": [*(section.get("outline") or []), section["title"]],
+                      "pages": [slide["start"]] if slide.get("start") else [], "sources": refs,
+                      "evidence_doc_id": int(chapter), "material_kinds": {}, "insufficient": False}
+            record["text"] = _point_text(record)
+            record["tokens"] = _tokens(record["text"])
+            result.append(record)
+    return result
 
 
 def _get_index(conn, db_path: Path, log_dir: Path, readable_versions, allow_build: bool):
@@ -306,7 +341,7 @@ def _evidence(conn, records):
         for source in point["sources"]:
             for cid in source["chunk_ids"]:
                 row = rows.get(cid)
-                if row is None or int(row["doc_id"]) != point["doc_id"] or cid in seen:
+                if row is None or int(row["doc_id"]) != point.get("evidence_doc_id", point["doc_id"]) or cid in seen:
                     continue
                 ref = str(row["source_ref"] or "")
                 text = re.sub(r"\s+", " ", str(row["text"] or "")).strip()

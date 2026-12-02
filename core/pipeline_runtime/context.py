@@ -101,6 +101,8 @@ DEFAULT_MODEL = "deepseek-flash"
 # 不同 key 时会用错钥匙。这里显式给出映射；**只在 context/凭据引用层用**，
 # 不改设置中心 API、不影响 `pipeline` 字段本身（审计仍看得到细粒度管线名）。
 CREDENTIAL_ALIASES: dict[str, str] = {
+    "question_bank": "kp",
+    "question_exam_tag": "kp",
     "courseware_kp": "kp",
     "knowledge_links": "kp",
     "textbook_teach": "kp",

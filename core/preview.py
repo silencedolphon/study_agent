@@ -215,12 +215,6 @@ def load_preview_prompts(path: str | os.PathLike | None = None) -> dict:
     p = prompt_file(path)
     blob = p.read_bytes()
     md = blob.decode("utf-8")
-    # Published data snapshots may still contain the old preview schema.
-    bundled = config.BUNDLE_ROOT / "logs" / "knowledge" / PREVIEW_PROMPT_NAME
-    if path is None and p != bundled and '"exam_focus"' in md and bundled.is_file():
-        p = bundled
-        blob = p.read_bytes()
-        md = blob.decode("utf-8")
     sys_p = kp_build._grab(md, "PROMPT-PREVIEW-SYS", p)
     user_p = kp_build._grab(md, "PROMPT-PREVIEW-USER", p)
     return {"sys": sys_p, "user": user_p, "sha256": hashlib.sha256(blob).hexdigest(),

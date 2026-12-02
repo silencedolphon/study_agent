@@ -38,19 +38,27 @@ try {
     # Open ReadOnly so the source file is not modified or locked.
     $pres = $app.Presentations.Open($Pptx, -1, 0, 0)
     $n = $pres.Slides.Count
-    $wanted = @{}
+    $wanted = [System.Collections.Generic.List[int]]::new()
     if (-not [string]::IsNullOrWhiteSpace($Pages)) {
         foreach ($part in $Pages.Split(',')) {
             $num = 0
-            if ([int]::TryParse($part.Trim(), [ref]$num)) { $wanted[$num] = $true }
+            if ([int]::TryParse($part.Trim(), [ref]$num) -and $num -ge 1 -and $num -le $n -and -not $wanted.Contains($num)) {
+                $wanted.Add($num)
+            }
         }
+    } else {
+        for ($i = 1; $i -le $n; $i++) { $wanted.Add($i) }
     }
-    for ($i = 1; $i -le $n; $i++) {
-        if ($wanted.Count -gt 0 -and -not $wanted.ContainsKey($i)) { continue }
+    foreach ($i in $wanted) {
         $name = 'slide_{0:d2}.png' -f $i
         $dest = Join-Path $Out $name
-        # Export(FileName, FilterName, ScaleWidth, ScaleHeight); 0 = keep aspect
-        $pres.Slides.Item($i).Export($dest, 'PNG', $Width, 0)
+        $pending = Join-Path $Out ('.{0}.{1}.png' -f $name, [Guid]::NewGuid().ToString('N'))
+        try {
+            $pres.Slides.Item($i).Export($pending, 'PNG', $Width, 0)
+            Move-Item -LiteralPath $pending -Destination $dest -Force
+        } finally {
+            if (Test-Path -LiteralPath $pending) { Remove-Item -LiteralPath $pending -ErrorAction SilentlyContinue }
+        }
     }
     Write-Output ("OK " + $n)
 }

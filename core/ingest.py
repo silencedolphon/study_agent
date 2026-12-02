@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import chunk as chunk_mod
-from . import config, db, extract, progress
+from . import config, db, extract, pdf_fidelity, progress
 from .embed import embed_documents_cached, get_embedder, to_blob
 
 # 估算 token 数：中文约 1 字 ≈ 0.7 token，英文约 0.25 token/字符。
@@ -68,15 +68,41 @@ def uses_chapter_ingest(folder: str) -> bool:
     return folder == "教材" or folder in EXAM_FOLDERS
 
 
-def has_chapter_index(folder: str, row) -> bool:
-    if not uses_chapter_ingest(folder):
+def uses_existing_textbook(folder: str, row) -> bool:
+    return bool(not folder and row and row["role"] == TEXTBOOK_ROLE)
+
+
+def has_chapter_index(folder: str, row, kind: str = "") -> bool:
+    if not uses_chapter_ingest(folder) and not uses_existing_textbook(folder, row):
         return True
     try:
         extra = json.loads(row["extra"] or "{}")
     except (TypeError, ValueError):
         return False
-    role = TEXTBOOK_ROLE if folder == "教材" else "reference"
-    return isinstance(extra, dict) and extra.get("chunk_scheme") == TEXTBOOK_CHUNK_SCHEME and row["role"] == role
+    role = "reference" if folder in EXAM_FOLDERS else TEXTBOOK_ROLE
+    if not isinstance(extra, dict) or extra.get("chunk_scheme") != TEXTBOOK_CHUNK_SCHEME or row["role"] != role:
+        return False
+    if kind == "pdf" and pdf_fidelity.enabled():
+        return bool(row["pdf_material_ready"])
+    return True
+
+def _referenced_pdf_chunks(conn, doc_id: int) -> list:
+    from .share_content import has_table
+
+    has_questions = has_table(conn, "question_bank_items") and conn.execute(
+        "SELECT 1 FROM question_bank_items WHERE doc_id=? LIMIT 1", (doc_id,)).fetchone()
+    has_sources = conn.execute(
+        "SELECT 1 FROM chunks c WHERE c.doc_id=? AND ("
+        "EXISTS(SELECT 1 FROM kp_sources k WHERE k.chunk_id=c.id) OR "
+        "EXISTS(SELECT 1 FROM mistakes m WHERE m.chunk_id=c.id)) LIMIT 1", (doc_id,)).fetchone()
+    if not (has_questions or has_sources):
+        return []
+    return [chunk_mod.Chunk(text=r["text"], heading_path=r["heading_path"] or "",
+                            source_ref=r["source_ref"] or "", ord=r["ord"])
+            for r in conn.execute(
+                "SELECT c.text,c.heading_path,c.source_ref,c.ord FROM chunks c "
+                "JOIN embeddings e ON e.chunk_id=c.id WHERE c.doc_id=? ORDER BY c.ord,c.id", (doc_id,))]
+
 
 # ---------------------------------------------------------------- 整页切块
 # 2026-10-19 用户需求：「课件入库不要再让大模型拆结构；**每一页切一块**；
@@ -432,7 +458,9 @@ def ingest_file(conn: sqlite3.Connection, path: Path, force: bool = False,
     # 与改造前逐字相同（回归对照见 tools/verify_c0088_regression.py）。
     folder = material_folder(path)
     exam_material = folder in EXAM_FOLDERS
-    is_textbook = _mode == TEXTBOOK_MODE or uses_chapter_ingest(folder)
+    rel = _rel(path)
+    original_row = conn.execute("SELECT role FROM documents WHERE path=?", (rel,)).fetchone() if not folder else None
+    is_textbook = _mode == TEXTBOOK_MODE or uses_chapter_ingest(folder) or uses_existing_textbook(folder, original_row)
     # 教材专线写库时要附带的两个权威声明（空值 = 走改造前的原路）
     tb_role = ("reference" if exam_material else TEXTBOOK_ROLE if is_textbook else
                "courseware" if folder == "课件" else "")
@@ -460,7 +488,7 @@ def ingest_file(conn: sqlite3.Connection, path: Path, force: bool = False,
     # 与切分那段唯一的差别：这里**不删也不改源文件**（传 `-KeepOriginal`），
     # 产物与源文件同目录并存。切分产出的是"同一份内容的另一种排布"，
     # 而旧格式源文件删掉就没了——用户手上可能只有这一份。
-    if exam_material or folder == "教材" and _mode != TEXTBOOK_MODE:
+    if is_textbook and (_mode != TEXTBOOK_MODE or exam_material):
         with_ocr, with_figures = True, False
 
     if kind == "legacy":
@@ -522,17 +550,15 @@ def ingest_file(conn: sqlite3.Connection, path: Path, force: bool = False,
     #
     # 原文件**不在库里留记录**——入库的是 `xxx_slides.pdf`，
     # 这样下次全量重导入时原文件会被再检测一次、再次指向切割版，不会重复索引。
-    if kind == "pdf" and not path.stem.endswith("_slides"):
+    if kind == "pdf" and not is_textbook and not path.stem.endswith("_slides"):
         try:
             from . import multippt as _mp
-            if _mp.needs_split(path):
-                dst = path.with_name(path.stem + "_slides.pdf")
-                if not dst.exists():
-                    progress.stage("切分多页幻灯片", note="一页里拼了多张 PPT")
-                    _r = _mp.split(path, dst)
-                    split_note = f"原 PDF 是'一页多张幻灯片'，已切出 {_r.get('slides', 0)} 张"
-                else:
-                    split_note = "原 PDF 是'一页多张幻灯片'，使用已切好的版本"
+            dst, prepared = _mp.prepare(path, on_split=lambda: progress.stage(
+                "切分多页幻灯片", note="一页里拼了多张 PPT"))
+            if prepared:
+                split_note = (f"原 PDF 是'一页多张幻灯片'，已切出 {prepared['slides']} 张"
+                              if prepared["status"] == "split"
+                              else "原 PDF 是'一页多张幻灯片'，使用已切好的版本")
                 path = dst.resolve()
                 rel_override = _rel(path)
                 if verbose:
@@ -556,13 +582,15 @@ def ingest_file(conn: sqlite3.Connection, path: Path, force: bool = False,
         tb_extra["original_source_hash"] = (content_hash if original_path == path else db.sha256_file(original_path))
     rel = rel_override or _rel(path)
     row = conn.execute(
-        "SELECT id, content_hash, status, n_chunks, role, extra FROM documents WHERE path=?",
+        "SELECT d.id,d.content_hash,d.status,d.n_chunks,d.role,d.extra,"
+        "EXISTS(SELECT 1 FROM pdf_question_material m WHERE m.doc_id=d.id "
+        "AND m.source_hash=d.content_hash) AS pdf_material_ready FROM documents d WHERE d.path=?",
         (rel,)
     ).fetchone()
     # "内容未变"才跳过——但**上次没成功入库的不算**（n_chunks=0）。
     # 否则一次失败会永久卡住这份资料：内容没变 → 永远跳过 → 再也没机会重试
     # （实测一本 452 页扫描教材因 OCR 报错失败后，修好了也重跑不了）。
-    if (row and has_chapter_index(folder, row) and row["content_hash"] == content_hash and not force
+    if (row and has_chapter_index(folder, row, kind) and row["content_hash"] == content_hash and not force
             and int(row["n_chunks"] or 0) > 0):
         return _tag({"path": rel, "status": "skipped", "reason": "内容未变",
                      "doc_id": int(row["id"])})
@@ -581,9 +609,24 @@ def ingest_file(conn: sqlite3.Connection, path: Path, force: bool = False,
     # 于是下面所有既有分支的行为**逐字不变**。
     zero_vision_stats: dict = {}
 
+    local_pdf = bool(kind == "pdf" and is_textbook and with_ocr and pdf_fidelity.enabled())
+    fidelity_result = None
+    if local_pdf:
+        try:
+            fidelity_result = pdf_fidelity.ensure(
+                path, content_hash, lambda lo, hi, total: progress.stage(
+                    "本地 PDF 识别", note=f"第 {lo}–{hi} / {total} 页"))
+            if len(fidelity_result["missing_pages"]) == fidelity_result["pages"]:
+                raise ValueError("所有页的保真识别均未返回内容")
+            res = pdf_fidelity.extract_result(fidelity_result, res)
+            tb_extra["pdf_fidelity"] = pdf_fidelity.VERSION
+        except (OSError, ValueError, RuntimeError) as exc:
+            fidelity_result = None
+            res.warnings.append(f"保真识别未完成，使用本地文字提取：{exc}")
+
     # 扫描版 PDF：补一次 OCR
     scanned = res.meta.get("scanned_pages") or []
-    if scanned and with_ocr and kind == "pdf":
+    if scanned and with_ocr and kind == "pdf" and fidelity_result is None:
         try:
             ocr_res = extract.ocr_pdf_pages(path, scanned)
             if ocr_res.blocks:
@@ -621,7 +664,7 @@ def ingest_file(conn: sqlite3.Connection, path: Path, force: bool = False,
         # 触发条件按卡的边界收窄到 pdf/pptx：其它类型（docx/txt/图片）保持
         # 改造前的语义与文案，一个字都不动。
         zero = None
-        if kind in ("pdf", "pptx"):
+        if kind in ("pdf", "pptx") and not local_pdf:
             zero = _zero_text_vision_pass(conn, rel, path, kind, res, content_hash,
                                           with_figures=with_figures, verbose=verbose)
         if zero is not None:
@@ -697,7 +740,7 @@ def ingest_file(conn: sqlite3.Connection, path: Path, force: bool = False,
     #      并调用 `clear_document_figures()`——白渲染一次不算，还平白多碰一次
     #      删块语句。本卡的红线明确要求不许碰既有识图产物，那就更不该走进去。
     # 有文字层的资料（`zero_vision_stats` 恒为空）走的仍是**原来的每一行**。
-    if with_figures and kind in ("pdf", "pptx") and not zero_vision_stats:
+    if with_figures and kind in ("pdf", "pptx") and not zero_vision_stats and not local_pdf:
         from . import figures as _fig
 
         progress.stage("识别图片", note="逐页调用视觉模型")
@@ -795,12 +838,43 @@ def ingest_file(conn: sqlite3.Connection, path: Path, force: bool = False,
     #     零模型调用），再**逐章**调用同一个 `chunk.chunk_blocks()` ——
     #     长度参数（700/1100/120/80）与课件完全同一套代码，没有任何重写，
     #     只是每个 `_Packer` 只看得到一章的块，于是块在结构上不可能跨章。
+    pdf_material = None
     if is_textbook:
         from . import textbook as _tb
 
         progress.stage("识别章节", note="书眉 + 章号单调（零模型调用）")
         chapters = _tb.detect_chapters(res.blocks, book_title=title)
-        chunks = _tb.cut_by_chapter(res.blocks, chapters, doc_meta=res.meta)
+        source_chapters = {} if fidelity_result is not None else None
+        chunks = _tb.cut_by_chapter(res.blocks, chapters, doc_meta=res.meta,
+                                    source_chapters=source_chapters)
+        indexed_chapters = {c.heading_path for c in chunks}
+        missing_chapters = [ch.title for ch in chapters.body
+                            if f"{chapters.book_title} > {ch.title}" not in indexed_chapters]
+        if missing_chapters:
+            return _tag({"path": rel, "status": "failed",
+                         "reason": "章节缺少切块：" + "、".join(missing_chapters)})
+        if source_chapters:
+            from . import pdf_questions
+
+            progress.stage("准备保真摘题数据", note="关联章节向量块，核对原页答案")
+            if row and not force and row["content_hash"] == content_hash and not row["pdf_material_ready"]:
+                old_chunks = _referenced_pdf_chunks(conn, row["id"])
+                if old_chunks and [(c.text, c.source_ref) for c in old_chunks] != [
+                        (c.text, c.source_ref) for c in chunks]:
+                    # Backfill OCR layout while retaining vector chunks that already have references.
+                    old_numbers = {_tb.indexed_chapter_number(c.heading_path) for c in old_chunks} - {0}
+                    if old_numbers != set(chapters.numbers()):
+                        return _tag({"path": rel, "status": "failed",
+                                     "reason": "旧版分章与本次识别结果有差异，已保留原索引和题库出处"})
+                    material = pdf_questions.prepare(path, fidelity_result, old_chunks, chapters, source_chapters)
+                    conn.execute("INSERT OR REPLACE INTO pdf_question_material(doc_id,source_hash,payload) VALUES(?,?,?)",
+                                 (row["id"], content_hash, material))
+                    db.bump_data_revision(conn)
+                    conn.commit()
+                    return _tag({"path": rel, "status": "updated", "doc_id": row["id"],
+                                 "chunks": len(old_chunks), "kind": kind,
+                                 "warnings": ["已补齐保真摘题数据，保留既有向量块和题库出处"]})
+            pdf_material = pdf_questions.prepare(path, fidelity_result, chunks, chapters, source_chapters)
         # 如实记账：章数、降级与否、跨章块数。方案文档第四节第 4 条要求
         # "识别失败的文档如实降级并报告，不假装成功"——降级时
         # `fallback=True`，切块退回"整份书名一级"，这里照实写出来。
@@ -861,7 +935,13 @@ def ingest_file(conn: sqlite3.Connection, path: Path, force: bool = False,
                          len(chunks), n_chars,
                          "ok" if not res.warnings else "partial",
                          role_override=tb_role, extra_patch=tb_extra)
-    _write_chunks(conn, doc_id, title, chunks, res, path, vecs=vecs)
+    if is_textbook:
+        conn.execute("DELETE FROM pdf_question_material WHERE doc_id=?", (doc_id,))
+        if pdf_material is not None:
+            conn.execute("INSERT INTO pdf_question_material(doc_id,source_hash,payload) VALUES(?,?,?)",
+                         (doc_id, content_hash, pdf_material))
+    _write_chunks(conn, doc_id, title, chunks, res, path, vecs=vecs,
+                  preserve_ids=bool(pdf_material is not None and row and row["content_hash"] == content_hash))
     conn.commit()
 
     warn = list(res.warnings) + ol_warn
@@ -1169,7 +1249,7 @@ def _ensure_doc_row(conn, rel: str, path: Path, kind: str, title: str,
 
 
 def _write_chunks(conn, doc_id: int, title: str, chunks: list,
-                  res, path: Path, vecs=None) -> int:
+                  res, path: Path, vecs=None, *, preserve_ids: bool = False) -> int:
     """把一个文档的切块写进库（先删旧的，再插新的 + 向量）。返回写入块数。
 
     注意：它会把该文档**所有**块删掉重建，识图块也不例外——
@@ -1193,6 +1273,19 @@ def _write_chunks(conn, doc_id: int, title: str, chunks: list,
             vecs = embed_documents_cached(texts, embedder=emb)
         except Exception:  # noqa: BLE001
             vecs = None
+    if preserve_ids:
+        existing = list(conn.execute("SELECT id,ord,text,source_ref FROM chunks WHERE doc_id=? ORDER BY ord,id",
+                                     (doc_id,)))
+        if (len(existing) == len(chunks) and
+                all((c.ord,c.text,c.source_ref) == tuple(old)[1:] for c,old in zip(chunks,existing))):
+            for i, (c, old) in enumerate(zip(chunks, existing)):
+                cid = old[0]
+                conn.execute("UPDATE chunks SET heading_path=? WHERE id=?", (c.heading_path or title,cid))
+                conn.execute("INSERT OR REPLACE INTO embeddings(chunk_id,model,dim,vec) VALUES(?,?,?,?)",
+                             (cid, config.EMBED_MODEL_REPO, int(vecs.shape[1]), to_blob(vecs[i])))
+            db.bump_data_revision(conn)
+            conn.commit()
+            return len(chunks)
     conn.execute("DELETE FROM chunks WHERE doc_id=?", (doc_id,))
     n = 0
     for i, c in enumerate(chunks):
