@@ -18,7 +18,7 @@ def snapshot():
 
 
 def plan(mode, doc_id, chapters, estimate):
-    if mode not in ("preview", "textbook"):
+    if mode != "preview":
         raise ValueError("未知批处理类型")
     doc_id = int(doc_id)
     chapters = list(dict.fromkeys(int(c) for c in chapters))
@@ -45,7 +45,7 @@ def plan(mode, doc_id, chapters, estimate):
 def start(token, estimate, launch, progress, busy):
     with _lock:
         if _state.get("active") or busy():
-            return {"ok": False, "error": "已有预习或教材总结任务在运行"}
+            return {"ok": False, "error": "已有预习任务在运行"}
         p = _plans.pop(str(token), None)
         if not p or time.time() - p["created"] > 1800 or p["db_path"] != str(Path(config.DB_PATH)):
             return {"ok": False, "error": "估算已过期或学科已切换，请重新估算"}

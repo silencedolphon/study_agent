@@ -1,7 +1,5 @@
-# Copyright (c) 2026 潜声海豚 <2227663973@qq.com>. All rights reserved.
-# 本源码为著作权人私有作品（proprietary）：仅供经书面授权的测试使用；
-# 未经著作权人许可，不得复制、分发、公开、发布或用于任何商业用途。
-# Unauthorized copying, distribution or publication is strictly prohibited.
+# Copyright (c) 2026 潜声海豚
+# SPDX-License-Identifier: MIT
 # File-ID: SA-02-675e389c   (project study_agent; keep this line)
 """知识库问答：检索 → 组织证据 → 调用大模型作答（带出处）。
 
@@ -39,10 +37,10 @@ from pathlib import Path
 # 需要把项目根加进 sys.path 并用绝对导入
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-    from core import config, db  # type: ignore
+    from core import config, db, prompt_settings  # type: ignore
     from core import search as search_mod  # type: ignore
 else:
-    from . import config, db, search as search_mod
+    from . import config, db, prompt_settings, search as search_mod
 
 try:
     from .pipeline_runtime import context as pipeline_context
@@ -56,20 +54,6 @@ except Exception:  # noqa: BLE001  （单文件自测模式）
 # DeepSeek 官方端点与模型
 DEEPSEEK_BASE = "https://api.deepseek.com"
 CHAT_MODEL = "deepseek-flash"
-
-# 凭据位置（DSH 统一管理，密钥不落在项目里）
-#
-# 卡 C-0071：这里原来还硬编码了作者本机的一条绝对路径
-# （`C:\Users\<作者>\.dsh\.credentials.yaml`）。三个理由把它删掉：
-#   1. 对别人毫无用处 —— 人家的用户名不是这个，那一项永远不会命中；
-#   2. 它让"没有密钥"这一**状态本身无法复现**：把 HOME 隔离到空目录后，
-#      这个写死的路径照样能读到本机凭据，于是"未配密钥"的界面永远测不出来；
-#   3. 公开源码里不该出现作者的用户名。
-# ⚠ 本机行为**逐字不变**：`Path.home()` 就是 `C:\Users\<作者>`，
-#   下面这一项与删掉的那一项指向同一个文件。
-CRED_PATHS = [
-    Path.home() / ".dsh" / ".credentials.yaml",
-]
 
 # 单条证据最多注入多少字符。块本身约 700 字，这里留出余量但不放任长块霸占上下文。
 MAX_CHUNK_CHARS = 1400
@@ -85,28 +69,12 @@ class ChatError(RuntimeError):
 
 # ---------------- 凭据 ----------------
 def load_api_key() -> str:
-    """从 DSH 凭据文件读 DeepSeek key。
-
-    刻意不把 key 写进项目 .env：两份密钥容易不一致，
-    而且项目目录更容易被复制/分享出去。
-    """
+    """Load the explicitly configured key for this installation."""
     import os
-    env = os.environ.get("DEEPSEEK_API_KEY")
-    if env and env.startswith("sk-"):
-        return env.strip()
-    for p in CRED_PATHS:
-        if not p.exists():
-            continue
-        try:
-            txt = p.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        m = re.search(r"DEEPSEEK_API_KEY\s*:\s*['\"]?(sk-[A-Za-z0-9_\-\.]{8,})", txt)
-        if m:
-            return m.group(1)
-    raise ChatError(
-        "没有找到 DEEPSEEK_API_KEY。请在 "
-        f"{CRED_PATHS[0]} 里配置，或设置同名环境变量。")
+    key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+    if key:
+        return key
+    raise ChatError("请在学习看板数据目录的 .env 中配置 DEEPSEEK_API_KEY。")
 
 
 # ---------------- 出处标签 ----------------
@@ -280,7 +248,7 @@ EXPAND_PROMPT = """你是检索助手。用户会用口语提问，而资料（�
 def expand_query(query: str) -> dict:
     """用模型把口语问题转成检索线索。失败时降级为不扩展，不影响主流程。"""
     try:
-        msgs = [{"role": "system", "content": EXPAND_PROMPT},
+        msgs = [{"role": "system", "content": prompt_settings.get("chat_expand", EXPAND_PROMPT)},
                 {"role": "user", "content": query}]
         r = chat_once(msgs, max_tokens=400, thinking=False, timeout=60,
                       temperature=0.0)
@@ -624,7 +592,7 @@ def build_messages(query: str, ev: list[Evidence],
         user = ("【资料片段】\n（没有检索到任何相关片段）\n\n"
                 f"【问题】\n{query}")
 
-    msgs: list[dict] = [{"role": "system", "content": SYSTEM_PROMPT}]
+    msgs: list[dict] = [{"role": "system", "content": prompt_settings.get("chat_system", SYSTEM_PROMPT)}]
     for h in (history or [])[-MAX_HISTORY_TURNS * 2:]:
         role = h.get("role")
         content = (h.get("content") or "").strip()

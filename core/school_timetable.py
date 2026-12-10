@@ -10,14 +10,13 @@ from . import config, timetable
 
 
 def pipeline_root():
-    configured = os.environ.get("STUDY_TIMETABLE_PIPELINE", "").strip()
-    roots = ([Path(configured).expanduser()] if configured else
-             [config.BUNDLE_ROOT.parent / "timetable-pipeline",
-              Path(r"D:\论文复现2\timetable-pipeline")])
-    for root in roots:
-        if (root / "timetable" / "cli.py").is_file():
-            return root.resolve()
-    raise ValueError("未找到教务课表管线。请在 .env 中将 STUDY_TIMETABLE_PIPELINE 设为原管线目录。")
+    location = os.environ.get("STUDY_TIMETABLE_PIPELINE", "").strip()
+    if not location:
+        raise ValueError("请在学习看板的数据目录 .env 中设置 STUDY_TIMETABLE_PIPELINE。")
+    root = Path(location).expanduser().resolve()
+    if not (root / "timetable" / "cli.py").is_file():
+        raise ValueError("找不到本机课表抓取管线，请检查 timetable-pipeline 所在目录。")
+    return root
 
 
 def prepare(payload):

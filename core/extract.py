@@ -1,7 +1,5 @@
-# Copyright (c) 2026 潜声海豚 <2227663973@qq.com>. All rights reserved.
-# 本源码为著作权人私有作品（proprietary）：仅供经书面授权的测试使用；
-# 未经著作权人许可，不得复制、分发、公开、发布或用于任何商业用途。
-# Unauthorized copying, distribution or publication is strictly prohibited.
+# Copyright (c) 2026 潜声海豚
+# SPDX-License-Identifier: MIT
 # File-ID: SA-07-0938b5aa   (project study_agent; keep this line)
 """文档提取：把各种格式统一成带出处定位的文本块。
 
@@ -198,7 +196,7 @@ def _table_blocks(table, page: int, start_para: int,
 def _need(mod: str) -> None:
     raise ExtractError(
         f"缺少依赖 {mod}，请安装：{_IMPORT_HINT.get(mod, mod)}\n"
-        f"（本机请用 G:\\study_agent\\venv\\Scripts\\python.exe -m pip install ...）"
+        "请重新运行学习看板的 install.cmd。"
     )
 
 

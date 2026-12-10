@@ -1,7 +1,5 @@
-# Copyright (c) 2026 潜声海豚 <2227663973@qq.com>. All rights reserved.
-# 本源码为著作权人私有作品，适用项目根目录 LICENSE（专有许可）。
-# 允许个人安装与使用；禁止反向工程、修改、再分发、商业使用及声称原创。
-# 本软件不含源码，按「现状」提供；详见 NOTICE.txt。     
+# Copyright (c) 2026 潜声海豚
+# SPDX-License-Identifier: MIT
 # File-ID: SA-21-3f81c9d2   (project study_agent; keep this line)
 r"""课件分享包：导出（入库数据 + 向量 + 知识点产物）与导入（零远程 AI 调用重建）。
 
@@ -85,9 +83,10 @@ import os
 import re
 import shutil
 import sqlite3
+import tempfile
 import time
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Callable, Iterator
 
 from . import config, db, share_content
@@ -189,6 +188,20 @@ def rel_to(path: Path, root: Path) -> str:
         return str(Path(path).resolve().relative_to(Path(root).resolve()))
     except ValueError:
         return str(Path(path).resolve())
+
+
+def _share_source_name(path, root: Path) -> str:
+    """Export a relative locator or basename rather than a private local path."""
+    value = str(path or "").replace("\\", "/")
+    if not value:
+        return ""
+    portable = PurePosixPath(value)
+    if portable.is_absolute() or PureWindowsPath(value).drive:
+        try:
+            return Path(value).resolve().relative_to(root.resolve()).as_posix()
+        except (OSError, ValueError):
+            return portable.name
+    return portable.name if ".." in portable.parts else portable.as_posix()
 
 
 def sha256_file(path: Path, block: int = 1 << 20) -> str:
@@ -442,14 +455,13 @@ def read_manifest(zip_path: Path | str) -> dict:
         raise ShareError("找不到分享包：%s" % p)
     try:
         with zipfile.ZipFile(p) as zf:
-            _scan_zip(zf)
-            if MANIFEST not in {i.filename for i in zf.infolist()}:
+            if MANIFEST not in zf.namelist():
                 raise ShareError("这不是分享包（缺 manifest.json）：%s" % p)
-            raw = zf.read(MANIFEST)
+            raw = _Entry(zf, MANIFEST).text()
     except zipfile.BadZipFile as e:
         raise ShareError("不是有效的 zip 文件：%s（%s）" % (p, e))
     try:
-        m = json.loads(raw.decode("utf-8"))
+        m = json.loads(raw)
     except (UnicodeDecodeError, ValueError) as e:
         raise ShareError("manifest.json 不是合法 JSON：%s" % e)
     if not isinstance(m, dict):
@@ -501,6 +513,11 @@ def inspect_package(zip_path: Path | str, *, deep: bool = True) -> dict:
         out["counts"] = dict(n_chunk)
         out["embeddings"] = _validate_embeddings(zf, manifest)
         out["knowledge"] = _check_knowledge(zf, manifest, members)
+        for entry in members:
+            if entry == FIGURES or entry.startswith((ORIG_DIR + "/", PAGE_DIR + "/")):
+                digest = _manifest_sha(manifest, entry)
+                if digest:
+                    _Entry(zf, entry, digest).verify()
         out["includes"] = {
             "original": any(m.startswith(ORIG_DIR + "/") for m in members),
             "pages": sum(1 for m in members if m.startswith(PAGE_DIR + "/")),
@@ -523,7 +540,7 @@ def _put_stream(zf: zipfile.ZipFile, name: str, blocks,
     zi = zipfile.ZipInfo(name, date_time=time.localtime()[:6])
     zi.compress_type = compress
     zi.external_attr = 0o644 << 16
-    with zf.open(zi, "w") as dst:
+    with zf.open(zi, "w", force_zip64=True) as dst:
         for b in blocks:
             if isinstance(b, str):
                 b = b.encode("utf-8")
@@ -587,14 +604,12 @@ def _readme(manifest: dict, doc: dict) -> str:
     inc = manifest.get("includes") or {}
     cnt = manifest.get("counts") or {}
     lines = [
-        "课件分享包（study_agent share package）",
+        "学习资料分享包（Study Agent）",
         "=" * 40,
         "",
         "这是什么：",
-        "  某位用户在本地知识库里已经做好的一份课件，被打包成这个文件。",
-        "  里面装的是**已经抽取、切块、向量化、并且做过 AI 知识点总结**的成果。",
-        "  导入方**不需要重新调用任何 AI 接口、也不需要重新嵌入**，",
-        "  就能得到同样的库内容、同样的检索能力、同样的知识点总结。",
+        "  此包包含导出者选中的学习资料及其可用成果。下方列出已有文本块、向量、",
+        "  知识点、原文件和页图。可以在接收学科中按原结构查阅已导入的内容。",
         "",
         "包里的东西：",
         "  文档      ：%s（%s）" % (src.get("title") or "", src.get("kind") or ""),
@@ -608,15 +623,12 @@ def _readme(manifest: dict, doc: dict) -> str:
         "  页图      ：%s" % ("有（pages/ 目录）" if inc.get("pages") else "未包含"),
         "",
         "怎么导入：",
-        "  本机知识库（G:\\study_agent）下执行：",
-        "    python tools\\share.py inspect --zip \"<这个文件>\"    先看看包里有什么",
-        "    python tools\\share.py import  --zip \"<这个文件>\"    导入当前学科",
-        "  也可以在知识库看板里点「导入分享包」。",
+        "  打开学习看板，切换到接收学科，在「总览 → 分享包」拖入 ZIP。",
+        "  查看包内清单后，选择导入方式。",
         "",
         "导入时会发生什么：",
         "  · 校验包结构、校验每个文件的 sha256、**校验向量模型与本机一致**；",
-        "  · 分配一个新的 doc_id（绝不覆盖本机已有资料），写入 documents/chunks/",
-        "    embeddings/figure_desc 并维护全文索引；",
+        "  · 根据导入方式新增、合并或跳过资料，并维护全文索引；",
         "  · 知识点产物按新的 doc_id 改名（文件名与文件内 meta.doc_id 同时改）；",
         "  · 全程**零次模型调用、零花费**。",
         "",
@@ -656,7 +668,8 @@ def export_doc(doc_id: int, out_path: Path | str | None = None, *,
                note: str = "", log_dir: Path | str | None = None,
                raw_dir: Path | str | None = None, root: Path | str | None = None,
                progress: Progress | None = None, children: list[str] | None = None,
-               minimize_context: bool = False) -> dict:
+               minimize_context: bool = False, unique_output: bool = False,
+               preserve_raw_path: bool = False) -> dict:
     """把一份课件导出成分享包。返回导出报告（含包路径、计数、体积）。
 
     默认 `with_original=False, with_pages=False`（大管家 2026 拍板）：
@@ -669,7 +682,12 @@ def export_doc(doc_id: int, out_path: Path | str | None = None, *,
     raw_dir = Path(raw_dir if raw_dir is not None else config.RAW_DIR)
     dbp = Path(db_path if db_path is not None else config.DB_PATH)
 
+    if minimize_context and not children:
+        raise ShareError("请选择至少一个子文件")
+    if minimize_context:
+        with_original = with_pages = False
     conn = db.connect(dbp)
+    tmp = None
     try:
         row = conn.execute("SELECT * FROM documents WHERE id=?", (int(doc_id),)).fetchone()
         if row is None:
@@ -681,7 +699,10 @@ def export_doc(doc_id: int, out_path: Path | str | None = None, *,
             out_path = root / SHARE_DIRNAME / ("%s-share.zip" % base)
         out = Path(out_path)
         out.parent.mkdir(parents=True, exist_ok=True)
-        tmp = out.with_name(out.name + ".part")
+        if unique_output:
+            out = _unique_path(out)
+        with tempfile.NamedTemporaryFile(dir=out.parent, prefix=".share-", suffix=".part", delete=False) as handle:
+            tmp = Path(handle.name)
 
         warnings: list[str] = []
         counts = {
@@ -715,8 +736,7 @@ def export_doc(doc_id: int, out_path: Path | str | None = None, *,
         orig_info: dict | None = None
         if with_original:
             if source_file is None:
-                warnings.append("勾选了「带原课件文件」，但本机找不到源文件（%s），"
-                                "已降级为不带原文件" % (doc.get("abs_path") or doc.get("path")))
+                warnings.append("找不到源文件，本包只包含可以导出的学习内容。")
             else:
                 orig_info = {"name": source_file.name, "bytes": source_file.stat().st_size,
                              "sha256": sha256_file(source_file), "entry": None}
@@ -724,6 +744,10 @@ def export_doc(doc_id: int, out_path: Path | str | None = None, *,
                 if wanted and wanted != orig_info["sha256"]:
                     warnings.append("磁盘上的源文件自入库后已更换，包中保留本次入库的子文件和出处")
                     orig_info = None
+                elif preserve_raw_path and source_file.is_relative_to(raw_dir.resolve()):
+                    orig_info["raw_path"] = source_file.relative_to(raw_dir.resolve()).as_posix()
+                    stat = source_file.stat()
+                    orig_info["source_version"] = f"{stat.st_size}:{stat.st_mtime_ns}"
 
         # ---- 识图页图 ----
         # 目录名由**源库**的文件名 stem 决定（与 figures 写图时同一个规则）
@@ -743,14 +767,14 @@ def export_doc(doc_id: int, out_path: Path | str | None = None, *,
                     page_files.append((f, "%s/%s/%s" % (PAGE_DIR, safe_dirname(src_stem), f.name)))
                     pages_bytes += f.stat().st_size
             if not page_files:
-                warnings.append("勾选了「带识图页图」，但本机没有渲染好的页图（%s），"
-                                "已降级为不带页图" % pdir)
+                warnings.append("缺少已渲染的页图，本包保留文字和可用的原件。")
 
         doc["title"] = title
         try:
             invalid = []
             records, artifacts = share_content.select(
-                *share_content.inventory(conn, doc, log_dir, invalid), children)
+                *share_content.inventory(conn, doc, log_dir, invalid), children,
+                scoped=minimize_context)
             if invalid:
                 warnings.append("以下子文件的来源已失效，请整理新版后再导出：" + "、".join(invalid))
             from . import pdf_fidelity
@@ -788,6 +812,8 @@ def export_doc(doc_id: int, out_path: Path | str | None = None, *,
         # ---- 知识点产物 ----
         know_items: list[dict] = []
         for suffix, obj in artifacts.items():
+            if minimize_context and suffix == KP_SUFFIX:
+                obj.setdefault("meta", {})["doc_id"] = int(doc_id)
             name = f"{doc_id}{suffix}"
             item = {"name": name, "entry": f"{KNOW_DIR}/{name}",
                     "source_doc_id": int(doc_id), "suffix": suffix}
@@ -822,8 +848,8 @@ def export_doc(doc_id: int, out_path: Path | str | None = None, *,
                             if isinstance(sub, list):
                                 n_sec += len(sub)
                     item["n_points"] = n_sec
-            except (OSError, ValueError) as e:
-                warnings.append("产物 %s 的元信息无法核对（%s）" % (name, e))
+            except (OSError, ValueError):
+                warnings.append("产物 %s 的元信息无法核对" % name)
             know_items.append(item)
 
         _ipc(progress, "export", 0, counts["chunks"])
@@ -883,8 +909,8 @@ def export_doc(doc_id: int, out_path: Path | str | None = None, *,
                 "extra": json.dumps({k: v for k, v in share_content.document_extra(doc).items()
                                      if k not in {"original_source", "original_source_hash", "source_revision_changed_at", "shared_from"}},
                                     ensure_ascii=False), "indexed_at": doc.get("indexed_at"),
-                "source_path": doc.get("path"),
-                "source_abs_name": Path(str(doc.get("abs_path") or doc.get("path"))).name,
+                "source_path": _share_source_name(doc.get("path"), root),
+                "source_abs_name": PurePosixPath(str(doc.get("abs_path") or doc.get("path") or "").replace("\\", "/")).name,
             }
             doc_out["file_name"] = doc_out["source_abs_name"] or (
                 "%s.%s" % (base, doc.get("kind") or "bin"))
@@ -906,12 +932,11 @@ def export_doc(doc_id: int, out_path: Path | str | None = None, *,
                 "note": note or "",
                 "source": {
                     "subject": subject or _subject_of(log_dir, root),
-                    "db": rel_to(dbp, root),
-                    "root_name": root.name,
+                    "db": _share_source_name(dbp, root),
                     "doc_id": int(doc_id),
                     "folder": share_content.source_folder(doc),
                     "title": title,
-                    "path": doc.get("path"),
+                    "path": _share_source_name(doc.get("path"), root),
                     "kind": doc.get("kind"),
                     "content_hash": doc.get("content_hash"),
                     "n_chunks": doc.get("n_chunks"),
@@ -952,6 +977,8 @@ def export_doc(doc_id: int, out_path: Path | str | None = None, *,
 
         os.replace(tmp, out)
     finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
         conn.close()
 
     size = out.stat().st_size
@@ -1298,6 +1325,8 @@ def _atomic_artifact(path: Path, data: bytes) -> None:
 
 def _place_content(conn, doc, doc_id, records, knowledge, id_map, log_dir, action,
                    written, replaced, reuse):
+    from . import share_coach
+
     by_suffix = {item["suffix"]: item for item in knowledge}
     target = dict(conn.execute("SELECT * FROM documents WHERE id=?", (doc_id,)).fetchone())
     outcomes, outputs = [], []
@@ -1372,6 +1401,7 @@ def _place_content(conn, doc, doc_id, records, knowledge, id_map, log_dir, actio
 
     pending = {}
     questions = []
+    coach_sections = []
 
     def hold(record, reason, payload=None):
         row = dict(record)
@@ -1401,6 +1431,9 @@ def _place_content(conn, doc, doc_id, records, knowledge, id_map, log_dir, actio
         if record["kind"] == share_content.QUESTION:
             questions.append(record)
             continue
+        if record["kind"] in share_coach.SECTION_KINDS.values():
+            coach_sections.append(record)
+            continue
         permitted = share_content.ARTIFACTS.get(share_content._chapter_info(suffix)[0], ()) if item else ()
         if (record["kind"], field) not in permitted or payload is None:
             hold(record, "缺少可归位的子文件数据", payload)
@@ -1424,10 +1457,11 @@ def _place_content(conn, doc, doc_id, records, knowledge, id_map, log_dir, actio
         changed = False
         totals = {"remapped": 0, "dropped": 0}
         for record, field, payload in selected:
+            upgrade_outline = record["kind"] == "mindmap" and bool(local.get("share_partial")) and not payload.get("share_partial")
             if record["kind"] == "mindmap":
                 payload = {key: value for key, value in payload.items()
                            if key not in {"knowledge_points", "terms", "merge_decisions"}}
-            if not field and existing is not None and action == "merge":
+            if not field and existing is not None and action == "merge" and not upgrade_outline:
                 outcomes.append((record, "skipped", "保留本地已有的同一份子文件"))
                 continue
             if record["kind"] == "term" and isinstance(payload, dict):
@@ -1456,6 +1490,8 @@ def _place_content(conn, doc, doc_id, records, knowledge, id_map, log_dir, actio
                     values[match] = obj["value"]
             elif record["kind"] == "mindmap":
                 local.update(obj)
+                if upgrade_outline:
+                    local.pop("share_partial", None)
             else:
                 local = obj
             for key in totals:
@@ -1465,10 +1501,16 @@ def _place_content(conn, doc, doc_id, records, knowledge, id_map, log_dir, actio
             outcomes.append((record, "success", "部分引用缺失" if stats["dropped"] else ""))
         if changed:
             local["source_tag"] = share_content.source_tag(target)
+            if suffix == KP_SUFFIX and local.get("share_partial"):
+                points = local.get("knowledge_points") or []
+                local["structure"] = share_content.selected_point_outline(points, target["title"])
+                local.setdefault("meta", {})["kp_total"] = len(points)
             save(item, local, totals, path, previous)
 
     if questions:
         outcomes.extend(share_content.import_questions(conn, target, questions, id_map, action))
+    if coach_sections:
+        outcomes.extend(share_coach.import_sections(conn, target, coach_sections, id_map, action))
     for owner, record in share_content.pending_for_target(conn, target):
         if share_content.placement(record):
             outcomes.append(place_linked_term(owner, record))
@@ -1492,7 +1534,7 @@ def import_package(zip_path: Path | str, *, db_path: Path | str | None = None,
                    root: Path | str | None = None, embed_model: str | None = None,
                    embed_dim: int | None = None, duplicate: bool = False,
                    dry_run: bool = False, progress: Progress | None = None,
-                   conflict_action: str = "skip") -> dict:
+               conflict_action: str = "skip", package_name: str = "") -> dict:
     """把一个分享包导入当前库。**全程零模型调用、零费用。**
 
     `duplicate=False`（默认）时，若本库已有相同 `content_hash` 的课件 → 不重复导入，
@@ -1544,7 +1586,7 @@ def import_package(zip_path: Path | str, *, db_path: Path | str | None = None,
             # ---- 1. 向量兼容性硬校验（最重要的一道闸）----
             lm, ld = local_embedding_identity(conn, embed_model, embed_dim)
             pm, pd = str(info["embedding"]["model"]), int(info["embedding"]["dim"])
-            if (pm, pd) != (lm, ld):
+            if info["counts"].get("embeddings", 1) and (pm, pd) != (lm, ld):
                 raise ShareError(
                     "向量模型与本库不一致，已拒绝导入（**不会**自动重算——重算要调用嵌入模型）。\n"
                     "  包里的向量：%s（dim=%d）\n  本库当前用：%s（dim=%d）\n"
@@ -1626,6 +1668,11 @@ def import_package(zip_path: Path | str, *, db_path: Path | str | None = None,
                     warnings.append("源文件分类无法识别，已按其资料类型归类")
                     folder = share_content.source_folder(doc)
                 target_raw = raw_dir / folder
+            original_name = clean_name(Path(orig_entry).name, 120)
+            portable_path = (manifest.get("original") or {}).get("raw_path")
+            if orig_entry and portable_path is not None:
+                target_path = share_content.raw_destination(raw_dir, portable_path)
+                target_raw, original_name = target_path.parent, target_path.name
 
             # ---- 4. 落库 ----
             if reuse:
@@ -1640,7 +1687,7 @@ def import_package(zip_path: Path | str, *, db_path: Path | str | None = None,
                         _Entry(zf, orig_entry, _manifest_sha(manifest, orig_entry)).verify()
                     else:
                         target_raw.mkdir(parents=True, exist_ok=True)
-                        new_file = _unique_path(target_raw / clean_name(Path(orig_entry).name, 120))
+                        new_file = _unique_path(target_raw / original_name)
                         _Entry(zf, orig_entry, _manifest_sha(manifest, orig_entry)).write_to(new_file)
                         written.append(new_file)
                         rel = _unique_rel(conn, rel_to(new_file, root))
@@ -1675,15 +1722,18 @@ def import_package(zip_path: Path | str, *, db_path: Path | str | None = None,
                     conn.execute("UPDATE documents SET n_chunks=?,n_chars=?,extra=? WHERE id=?",
                                  (n_local, n_chars, share_content.canonical(extra), new_doc_id))
             else:
-                orig_name = (Path(str(orig_entry)).name if orig_entry
-                             else str(doc.get("file_name") or "courseware.bin"))
                 new_file = None
                 if orig_entry:
                     target_raw.mkdir(parents=True, exist_ok=True)
-                    target = _unique_path(target_raw / clean_name(orig_name, 120))
-                    n_b, _h = _Entry(zf, orig_entry, _manifest_sha(manifest, orig_entry)
-                                     ).write_to(target)
-                    written.append(target)
+                    target = target_raw / original_name
+                    entry = _Entry(zf, orig_entry, _manifest_sha(manifest, orig_entry))
+                    if portable_path and target.is_file() and entry.want == sha256_file(target):
+                        entry.verify()
+                        n_b = target.stat().st_size
+                    else:
+                        target = _unique_path(target)
+                        n_b, _h = entry.write_to(target)
+                        written.append(target)
                     new_file = target
                     if n_b != int(doc.get("size_bytes") or n_b):
                         warnings.append("原文件字节数 %d 与 doc.json 记录的 %d 不同"
@@ -1717,7 +1767,7 @@ def import_package(zip_path: Path | str, *, db_path: Path | str | None = None,
                 extra_new["shared_from"] = {
                     "board_id": manifest.get("board_id"),
                     "format": FORMAT, "format_version": int(info["format_version"]),
-                    "package": zp.name, "package_path": str(zp),
+                    "package": package_name or zp.name,
                     "package_sha256": pkg_sha,
                     "exported_at": manifest.get("created_at"),
                     "exported_by": manifest.get("exported_by") or "",
@@ -1800,6 +1850,7 @@ def import_package(zip_path: Path | str, *, db_path: Path | str | None = None,
             k_out, remap_stats, outcomes = _place_content(
                 conn, doc, new_doc_id, records, know, src_to_new, log_dir,
                 conflict_action, written, replaced, reuse)
+            share_content.reroute_point_references(conn, doc["content_hash"])
 
             # 页图：写到本库 logs/figure_desc/<新文件名 stem>/，供"以后重跑识图"复用
             n_pages = 0

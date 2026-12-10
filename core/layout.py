@@ -1,7 +1,5 @@
-# Copyright (c) 2026 潜声海豚 <2227663973@qq.com>. All rights reserved.
-# 本源码为著作权人私有作品（proprietary）：仅供经书面授权的测试使用；
-# 未经著作权人许可，不得复制、分发、公开、发布或用于任何商业用途。
-# Unauthorized copying, distribution or publication is strictly prohibited.
+# Copyright (c) 2026 潜声海豚
+# SPDX-License-Identifier: MIT
 # File-ID: SA-12-b8997aba   (project study_agent; keep this line)
 #
 # 重建注（卡 C-0117）：本文件在 2026-10-14 的源码重建中**整份丢失**，重建清单
@@ -10,7 +8,7 @@
 # （看板红字：cannot import name 'layout' from 'core'）。
 #
 # 本版由**打包字节码真值**逐条还原，不是照调用点猜的：
-#   C:\Users\Lenovo\StudyDashboard.exe_extracted\PYZ.pyz_extracted\core\layout.pyc
+#   StudyDashboard.exe_extracted\PYZ.pyz_extracted\core\layout.pyc
 #   （15,135 字节 / CPython 3.13；出自 v1.1 发布包，故障前的完整时间点）
 #   · 函数名、参数名、局部变量名、常量、控制流**与字节码逐条等价**；
 #   · docstring 逐字取自字节码的常量表 —— 那是原版真值，不是重写；

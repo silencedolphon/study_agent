@@ -77,13 +77,17 @@ def main() -> int:
 
     plan: list[str] = []
     for name in REQUIRED + [args.onnx]:
+        dest = target / name
+        if not args.list and dest.is_file() and dest.stat().st_size > 0:
+            print(f"  [已有] {name}")
+            continue
         st = head_ok(resolve_url(args.repo, name, args.revision))
         mark = "OK  " if st == 200 else f"HTTP {st}"
         print(f"  [{mark}] {name}")
         if st == 200:
             plan.append(name)
-        elif name == args.onnx:
-            print(f"    !! 关键文件 {name} 不可用，请用 --onnx 指定其它精度")
+        else:
+            print(f"    缺少模型文件 {name}，请检查下载源后重新运行。")
             return 2
 
     if args.list:
@@ -99,7 +103,6 @@ def main() -> int:
         download(resolve_url(args.repo, name, args.revision), dest)
 
     print(f"\n完成。模型目录: {target}")
-    print("自检:  python tools/check_env.py")
     return 0
 
 

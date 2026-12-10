@@ -3,12 +3,17 @@ import {pathToFileURL} from 'node:url';
 
 export const name = 'study-worker';
 export const inject = ['tools', 'subagents'];
-const maxWorkers = 8;
-
 export async function apply(ctx) {
   const module = resolve(process.env.STUDY_DSH_RUNTIME, 'node_modules/@deepseek-ai/dsh-tools/lib/index.js');
   const {defineTool} = await import(pathToFileURL(module));
   const endpoint = new URL('worker', process.env.STUDY_CONSOLE_MCP_URL);
+  const maxWorkers = Number(process.env.STUDY_CONSOLE_MAX_SUBAGENTS);
+  const workerModel = process.env.STUDY_CONSOLE_SUBAGENT_MODEL;
+  const workerEffort = process.env.STUDY_CONSOLE_SUBAGENT_EFFORT;
+  const agentOptions = {
+    ...(workerModel && {model: workerModel}),
+    ...(workerEffort && {reasoningEffort: workerEffort}),
+  };
   async function bridge(values, signal){
     const response = await fetch(endpoint, {method:'POST', signal, headers:{'Content-Type':'application/json',
       Authorization:'Bearer '+process.env.STUDY_CONSOLE_MCP_TOKEN}, body:JSON.stringify(values)});
@@ -22,7 +27,7 @@ export async function apply(ctx) {
     try {
       plan = await bridge({action:'begin', task_id:taskId}, exec.signal);
       child = await ctx.subagents.startActivation({provider:'spawn',label:plan.label,delivery:'caller',signal:exec.signal,
-        parent:exec.agent,maxDepth:1,prompt:[{type:'text',text:plan.prompt}]});
+        parent:exec.agent,maxDepth:1,agentOptions,prompt:[{type:'text',text:plan.prompt}]});
       stop = () => { void child.dispose().catch(()=>{}); };
       exec.signal.addEventListener('abort', stop, {once:true});
       if (exec.signal.aborted) stop();
@@ -42,7 +47,7 @@ export async function apply(ctx) {
 
   ctx.effect(()=>ctx.tools.register(defineTool({
     name:'study_worker',
-    description:'同时派发一组独立任务给不同的原生 Harness 子代理。传入 study_plan 返回的 task_id，每批最多 8 个，返回各自的保存结果。',
+    description:`同时派发一组独立任务给不同的原生 Harness 子代理。传入 study_plan 返回的 task_id，每批最多 ${maxWorkers} 个，返回各自的保存结果。`,
     parameters:{task_ids:{type:'array',items:{type:'string'},required:true}},
     output:{schema:{type:'array',items:{type:'object',additionalProperties:false,properties:{
       task_id:{type:'string',required:true},status:{type:'string',required:true},

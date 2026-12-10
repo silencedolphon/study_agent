@@ -1,7 +1,5 @@
-# Copyright (c) 2026 潜声海豚 <2227663973@qq.com>. All rights reserved.
-# 本源码为著作权人私有作品（proprietary）：仅供经书面授权的测试使用；
-# 未经著作权人许可，不得复制、分发、公开、发布或用于任何商业用途。
-# Unauthorized copying, distribution or publication is strictly prohibited.
+# Copyright (c) 2026 潜声海豚
+# SPDX-License-Identifier: MIT
 # File-ID: SA-04-f5cdd2d5   (project study_agent; keep this line)
 """集中配置：从 .env 读取，带默认值，全项目唯一配置入口。"""
 from __future__ import annotations
@@ -14,6 +12,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 
 def _roots() -> tuple[Path, Path]:
@@ -64,8 +63,6 @@ def _load_env(path: Path) -> None:
 
 
 _load_env(ROOT / ".env")
-if ROOT != BUNDLE_ROOT:
-    _load_env(BUNDLE_ROOT / ".env")
 
 
 def _path(key: str, default: str) -> Path:
@@ -90,17 +87,13 @@ def _float(key: str, default: float) -> float:
 #
 # 默认值一律挂在 `ROOT`（可写数据根）下；打包模式下它就是 exe 同级目录。
 def _default_model_dir() -> Path:
-    """嵌入模型目录的默认值（卡 C-0073）。
-
-    源码模式：项目根 `models/bge-small-zh-v1.5`——与改动前**逐字相同**。
-    打包模式：exe 同级若自备 `models/bge-small-zh-v1.5` 就优先用它
-    （留给"想换模型"的人一条路），否则用随包分发的那一份（在解包目录里，
-    对方下载完不用自己再拉 100MB 模型）。
-    """
+    """Use a complete model from the data directory or the local installation."""
     own = ROOT / "models" / "bge-small-zh-v1.5"
-    bundled = BUNDLE_ROOT / "models" / "bge-small-zh-v1.5"
-    if not own.exists() and (getattr(sys, "frozen", False) or bundled.exists()):
-        return bundled
+    installed = os.environ.get("STUDY_AGENT_INSTALLED_MODEL_DIR")
+    candidates = [own, Path(installed)] if installed else [own]
+    for candidate in candidates:
+        if (candidate / "tokenizer.json").is_file() and (candidate / "onnx" / "model_quantized.onnx").is_file():
+            return candidate
     return own
 
 
@@ -323,7 +316,7 @@ def _seed_bundle_assets() -> list[str]:
     """
     if ROOT == BUNDLE_ROOT:
         return []
-    src = BUNDLE_ROOT / "logs" / "knowledge"
+    src = BUNDLE_ROOT / "core" / "prompts"
     if not src.is_dir():
         return []
     dst = Path(LOG_DIR) / "knowledge"
@@ -384,7 +377,16 @@ SETTINGS_FILE = _path(
 #   真实配置的前提下测"改一个值 → 真管线用新值"。正常运行时它永远是
 #   `config.local.json`（已被 .gitignore 忽略）。
 
-# 七条管线（界面的分区，顺序即界面顺序）
+CONSOLE_OFFICIAL_BASE_URL = "https://api.deepseek.com/anthropic"
+CONSOLE_DEFAULT_MODEL = "deepseek-flash"
+CONSOLE_DEFAULT_CONTEXT_WINDOW = 1_048_576
+CONSOLE_DEFAULT_MAX_TOKENS = 393_216
+CONSOLE_DEFAULT_MAX_SUBAGENTS = 8
+_CONSOLE_KEY_DESTINATION = "CONSOLE_API_KEY_DESTINATION"
+_CONSOLE_ENDPOINT_ERROR = "请输入 Messages API 根地址。远程地址需用 HTTPS，地址中不能包含密钥或 /messages。"
+_NODE_MAX_TIMER_SECONDS = 2_147_483
+
+# 设置分区，顺序即界面顺序
 _PIPELINES: list[dict] = [
     {
         "id": "chat", "label": "AI 问答", "icon": "💬",
@@ -433,6 +435,11 @@ _PIPELINES: list[dict] = [
         "sub": "从外部名词资料筛选章节词条并关联课件知识点 · core/external_terms.py",
         "desc": "读取名词词典或学科汇总资料，结合手动关联教材章节的正文筛选本章名词，"
                 "再匹配到课件知识点并记录课件页码。与教材知识点总结中的名词提炼独立。",
+    },
+    {
+        "id": "console", "label": "操作台", "icon": "⌘",
+        "sub": "DeepSeek Harness",
+        "desc": "配置操作台和自学教练的模型连接、上下文预算与子代理并行数。设置在下一轮请求生效。",
     },
 ]
 
@@ -497,9 +504,6 @@ _FIELDS: list[dict] = [
      "hint": "名词解释功能（core/kp_build.py::build_terms）的输出上限。"
              "★ 0 = 无上限；与知识点总结共用本管线模型。"},
     # ---------------- 管线 3：入库 ----------------
-    {"pipeline": "ingest", "key": "INGEST_AUTO_KP", "label": "入库后自动整理课件知识点",
-     "type": "bool", "default": 1,
-     "hint": "课件入库完成后继续整理知识点；会产生额外模型调用和费用。可随时关闭。"},
     {"pipeline": "ingest", "key": "INGEST_MODEL", "label": "结构分析模型", "type": "str",
      "default": "deepseek-flash",
      "hint": "入库时「让模型看完整份课件、画出结构、给每页定路径」这一步用的模型。"},
@@ -601,9 +605,6 @@ _FIELDS: list[dict] = [
      "hint": "★ 2026-10-20 起**默认开启**（用户要求可用；仍可在此关闭）。"
              "关着时预习的启动入口会直接拒绝并告诉你打开这一项；"
              "开启后才会真的调模型花钱（每章 1 次调用）。"},
-    {"pipeline": "preview", "key": "PREVIEW_AUTO_TEXTBOOK_KP", "label": "预习时同时整理教材知识点",
-     "type": "bool", "default": 1,
-     "hint": "生成预习时并行整理本章教材知识点；确认框会列出额外调用量。可随时关闭。"},
     {"pipeline": "preview", "key": "PREVIEW_MODEL", "label": "模型名", "type": "str",
      "default": "deepseek-flash",
      "hint": "落位 core/preview.py::model_name()。人拍板要求 deepseek-flash；"
@@ -676,10 +677,56 @@ _FIELDS: list[dict] = [
     {"pipeline": "external_terms", "key": "EXTERNAL_TERMS_MAX_TOKENS",
      "label": "单段输出上限（token；0 = 无上限）", "type": "int", "default": 0,
      "hint": "★ 0 = 无上限（请求里不发送 max_tokens）；设成正数可限制单段模型输出。"},
+
+    # 操作台运行独立的 Harness 进程，下一轮读取这些设置。
+    {"pipeline": "console", "key": "CONSOLE_MODEL", "label": "模型名", "type": "str",
+     "default": CONSOLE_DEFAULT_MODEL,
+     "hint": "官方模型可用 deepseek-flash 或 deepseek-v4-pro；自定义端点请填该端点提供的模型 ID。"},
+    {"pipeline": "console", "key": "CONSOLE_BASE_URL", "label": "API Base", "type": "str",
+     "default": CONSOLE_OFFICIAL_BASE_URL,
+     "hint": "填写支持 Messages API 的根地址，Harness 会在请求时追加 /v1/messages。"},
+    {"pipeline": "console", "key": "CONSOLE_API_KEY", "label": "API 密钥", "type": "secret",
+     "default": "",
+     "hint": "官方地址可沿用本机已有 DeepSeek 密钥。更换 API 地址时请在同一次保存中填写新地址对应的密钥。"},
+    {"pipeline": "console", "key": "CONSOLE_REASONING_EFFORT", "label": "推理强度", "type": "enum",
+     "choices": ["auto", "off", "low", "high", "max"], "default": "auto",
+     "hint": "自动档让自学教练使用 max，普通操作台使用模型默认档。off 关闭推理。"},
+    {"pipeline": "console", "key": "CONSOLE_CONTEXT_WINDOW", "label": "上下文窗口（token）", "type": "int",
+     "default": CONSOLE_DEFAULT_CONTEXT_WINDOW, "min": 65_536, "max": CONSOLE_DEFAULT_CONTEXT_WINDOW,
+     "hint": "Harness 用这个窗口估算可用上下文并压缩历史。请填写服务端模型支持的窗口大小。"},
+    {"pipeline": "console", "key": "CONSOLE_MAX_TOKENS", "label": "单次输出上限（token）", "type": "int",
+     "default": 0, "min": 0, "max": CONSOLE_DEFAULT_MAX_TOKENS,
+     "hint": "0 代表自动：自学教练 393216，普通操作台 4096。窗口较小时会缩减输出配额，为输入留出空间。"},
+    {"pipeline": "console", "key": "CONSOLE_MAX_SUBAGENTS", "label": "子代理并行数", "type": "int",
+     "default": CONSOLE_DEFAULT_MAX_SUBAGENTS, "min": 1, "max": CONSOLE_DEFAULT_MAX_SUBAGENTS,
+     "hint": "自学教练每批可同时处理的独立任务数。设为 1 时逐个处理。"},
+    {"pipeline": "console", "key": "CONSOLE_SUBAGENT_MODEL", "label": "子代理模型", "type": "str",
+     "default": "", "advanced": True, "hint": "留空时与主代理使用同一个模型。共用上面的 API 连接。"},
+    {"pipeline": "console", "key": "CONSOLE_SUBAGENT_REASONING_EFFORT", "label": "子代理推理强度", "type": "enum",
+     "choices": ["inherit", "off", "low", "high", "max"], "default": "inherit", "advanced": True,
+     "hint": "继承主代理的推理档位，或单独为子代理指定档位。"},
+    {"pipeline": "console", "key": "CONSOLE_MAX_PARALLEL_TOOL_CALLS", "label": "并行工具调用数", "type": "int",
+     "default": 10, "min": 1, "max": 100, "advanced": True,
+     "hint": "每个代理单步最多同时发起多少个可并行的工具调用。"},
+    {"pipeline": "console", "key": "CONSOLE_COMPACTION_PERCENT", "label": "上下文压缩阈值（%）", "type": "int",
+     "default": 80, "min": 25, "max": 99, "advanced": True,
+     "hint": "达到此窗口占比时触发压缩。Harness 也会为下一条输出和压缩本身留出预算。"},
+    {"pipeline": "console", "key": "CONSOLE_TIMEOUT_SECONDS", "label": "单轮处理时限（秒）", "type": "int",
+     "default": 0, "min": 0, "max": _NODE_MAX_TIMER_SECONDS, "advanced": True,
+     "hint": "从发给 Harness 本轮指令开始计时。0 表示操作台不额外限制处理时长。"},
+    {"pipeline": "console", "key": "CONSOLE_STARTUP_TIMEOUT_SECONDS", "label": "启动等待时限（秒）", "type": "int",
+     "default": 40, "min": 1, "max": 600, "advanced": True,
+     "hint": "首次 SDK 握手等待时长。启动超时后重试一次，第二次等待时长为首次的 1.5 倍。"},
+    {"pipeline": "console", "key": "CONSOLE_TOOL_TIMEOUT_SECONDS", "label": "看板工具调用时限（秒）", "type": "int",
+     "default": 0, "min": 0, "max": _NODE_MAX_TIMER_SECONDS, "advanced": True,
+     "hint": "Harness 等待看板工具响应的时间。0 表示操作台不额外限制。"},
+    {"pipeline": "console", "key": "CONSOLE_STREAM_IDLE_TIMEOUT_SECONDS", "label": "模型流空闲时限（秒）", "type": "int",
+     "default": 172_800, "min": 1, "max": _NODE_MAX_TIMER_SECONDS, "advanced": True,
+     "hint": "已发出的模型请求在等待下一段响应期间可空闲的最长时间。"},
 ]
 
 _FIELDS_BY_KEY: dict[str, dict] = {f["key"]: f for f in _FIELDS}
-_PIPELINE_IDS = tuple(p["id"] for p in _PIPELINES)
+_PIPELINE_IDS = tuple(p["id"] for p in _PIPELINES if p["id"] != "console")
 
 # 每条管线「端点 / 模型 / 密钥」三个落位键
 # ⚠ 卡 C-0094：新增一条管线**必须同时改这三处与上面的 `_PIPELINES`**，
@@ -777,12 +824,13 @@ def _coerce(spec: dict, raw):
     """把字符串/任意输入折成该字段的类型；折不动就用默认值（绝不抛异常）。"""
     t = spec["type"]
     if t in ("int", "bool", "fixed"):
-        if isinstance(raw, bool):
-            return 1 if raw else 0
         try:
-            return int(str(raw).strip() or spec["default"])
+            value = int(raw) if isinstance(raw, bool) else int(str(raw).strip() or spec["default"])
         except (TypeError, ValueError):
             return int(spec["default"])
+        if "min" in spec and not spec["min"] <= value <= spec["max"]:
+            return int(spec["default"])
+        return value
     if t == "float":
         try:
             return float(str(raw).strip() or spec["default"])
@@ -805,6 +853,8 @@ def value_of(key: str, default=None):
     if spec is None:
         return os.environ.get(key, default)
     _ensure_loaded()
+    if key == "CONSOLE_API_KEY":
+        return _console_key()
     raw = _SETTINGS.get(key)
     if raw is None:
         raw = os.environ.get(spec.get("env") or key, spec["default"])
@@ -823,6 +873,53 @@ def value_int(key: str, default: int = 0) -> int:
         return int(default)
 
 
+def console_base_url(value: str) -> str:
+    endpoint = value.rstrip("/")
+    if not endpoint:
+        return CONSOLE_OFFICIAL_BASE_URL
+    try:
+        url = urlsplit(endpoint)
+        loopback = url.hostname in {"127.0.0.1", "localhost", "::1"}
+        if (url.hostname and url.port != 0 and (url.scheme == "https" or (url.scheme == "http" and loopback))
+                and url.username is None and not any(c.isspace() for c in endpoint)
+                and not any(c in endpoint for c in ("\\", "?", "#"))
+                and not url.path.endswith("/messages")):
+            return endpoint
+    except ValueError:
+        pass
+    raise ValueError(_CONSOLE_ENDPOINT_ERROR)
+
+
+def _console_destination(settings: dict) -> str:
+    raw = settings.get("CONSOLE_BASE_URL")
+    if raw is None:
+        raw = os.environ.get("CONSOLE_BASE_URL", "")
+    try:
+        return console_base_url(str(raw).strip())
+    except ValueError:
+        return ""
+
+
+def _console_key() -> str:
+    settings = _SETTINGS
+    destination = _console_destination(settings)
+    if not destination:
+        return ""
+    saved = str(settings.get("CONSOLE_API_KEY") or "").strip()
+    if saved:
+        # Backfill the association for files created before keys recorded their endpoint.
+        saved_endpoint = settings.get(_CONSOLE_KEY_DESTINATION)
+        if saved_endpoint is None:
+            saved_endpoint = _console_destination({
+                "CONSOLE_BASE_URL": settings.get("CONSOLE_BASE_URL") or CONSOLE_OFFICIAL_BASE_URL,
+            })
+        if destination == saved_endpoint:
+            return saved
+    if destination == _console_destination({}):
+        return os.environ.get("CONSOLE_API_KEY", "").strip()
+    return ""
+
+
 def is_set(key: str) -> bool:
     """密钥类字段：本机是否已经有一把（用于界面显示"已保存 …后4位"）。"""
     return bool(str(value_of(key) or "").strip())
@@ -830,7 +927,19 @@ def is_set(key: str) -> bool:
 
 def key_tail(key: str) -> str:
     v = str(value_of(key) or "").strip()
+    if key == "CONSOLE_API_KEY" and len(v) <= 4:
+        return ""
     return v[-4:] if v else ""
+
+
+def _public_value(key: str):
+    value = value_of(key)
+    if key == "CONSOLE_BASE_URL":
+        try:
+            return console_base_url(value)
+        except ValueError:
+            return ""
+    return value
 
 
 def _write_settings_file(data: dict) -> None:
@@ -851,14 +960,18 @@ def save_settings(patch: dict) -> dict:
     返回 `{"ok", "saved", "skipped", "errors", "values", "applied", ...}`，
     界面据此提示"哪几项变了、是否要重启"（答案：不用重启）。
     """
-    _ensure_loaded()
     patch = patch or {}
     saved: list[str] = []
     skipped: list[str] = []
     errors: list[str] = []
     global _SETTINGS, _SETTINGS_MTIME
     with _SETTINGS_LOCK:
+        _ensure_loaded()
         cur = dict(_SETTINGS)
+        previous_destination = _console_destination(cur)
+        destination = previous_destination
+        if "CONSOLE_BASE_URL" in patch:
+            destination = _console_destination({"CONSOLE_BASE_URL": str(patch["CONSOLE_BASE_URL"] or "")})
         for k, v in patch.items():
             spec = _FIELDS_BY_KEY.get(str(k))
             if spec is None or spec["type"] in ("note", "fixed"):
@@ -867,18 +980,34 @@ def save_settings(patch: dict) -> dict:
             if spec["type"] == "secret" and not str(v or "").strip():
                 skipped.append(str(k))          # ★ 留空＝不改（防止把已有密钥清空）
                 continue
+            if k == "CONSOLE_API_KEY" and not destination:
+                errors.append("请先填写有效的操作台 API 地址，再保存该地址对应的密钥。")
+                continue
             if spec["type"] == "enum" and str(v).strip() not in spec["choices"]:
                 errors.append("%s：取值必须是 %s"
                               % (k, "/".join(spec["choices"])))
                 continue
-            if spec["type"] in ("int", "bool") and str(v).strip() not in ("",):
+            if spec["type"] in ("int", "bool") and str(v).strip():
                 try:
-                    int(str(v).strip())
+                    number = int(str(v).strip())
                 except (TypeError, ValueError):
                     errors.append("%s：必须是整数" % k)
                     continue
+                if "min" in spec and not spec["min"] <= number <= spec["max"]:
+                    errors.append("%s：取值必须在 %s–%s 之间" % (k, spec["min"], spec["max"]))
+                    continue
+            if k == "CONSOLE_BASE_URL":
+                if not destination:
+                    errors.append(_CONSOLE_ENDPOINT_ERROR)
+                    continue
+                v = destination
             cur[str(k)] = str(_coerce(spec, v))
             saved.append(str(k))
+        if "CONSOLE_API_KEY" in saved:
+            cur[_CONSOLE_KEY_DESTINATION] = destination
+        elif "CONSOLE_BASE_URL" in saved and destination != previous_destination:
+            cur.pop("CONSOLE_API_KEY", None)
+            cur.pop(_CONSOLE_KEY_DESTINATION, None)
         if errors and not saved:
             return {"ok": False, "saved": [], "skipped": skipped, "errors": errors,
                     "values": settings_values(), "restart_required": False}
@@ -898,12 +1027,17 @@ def save_settings(patch: dict) -> dict:
 
 def reset_settings(keys: list[str] | None = None) -> dict:
     """把若干键（默认全部）恢复成"未设置"＝跟随 .env / 内置默认。"""
-    _ensure_loaded()
     global _SETTINGS, _SETTINGS_MTIME
     with _SETTINGS_LOCK:
+        _ensure_loaded()
         cur = dict(_SETTINGS)
+        previous_destination = _console_destination(cur)
         for k in (keys if keys else list(cur)):
-            cur.pop(str(k), None)
+            if str(k) != _CONSOLE_KEY_DESTINATION:
+                cur.pop(str(k), None)
+        if "CONSOLE_API_KEY" not in cur or _console_destination(cur) != previous_destination:
+            cur.pop("CONSOLE_API_KEY", None)
+            cur.pop(_CONSOLE_KEY_DESTINATION, None)
         _write_settings_file(cur)
         _SETTINGS = cur
         _SETTINGS_MTIME = SETTINGS_FILE.stat().st_mtime
@@ -921,7 +1055,7 @@ def settings_values() -> dict:
         elif t == "note":
             out[k] = f.get("text", "")
         else:
-            out[k] = value_of(k)
+            out[k] = _public_value(k)
     return out
 
 
@@ -939,12 +1073,14 @@ def settings_payload() -> dict:
                     "env": f.get("env") or f["key"]}
             if f["type"] == "enum":
                 item["choices"] = list(f["choices"])
+            if "min" in f:
+                item.update(min=f["min"], max=f["max"])
             if f["type"] == "secret":
                 item["value"] = ""            # ★ 明文永不回传前端
                 item["set"] = is_set(f["key"])
                 item["tail"] = key_tail(f["key"])
             else:
-                item["value"] = value_of(f["key"])
+                item["value"] = _public_value(f["key"])
             fields.append(item)
         pipes.append({"id": p["id"], "label": p["label"], "icon": p["icon"],
                       "sub": p["sub"], "desc": p["desc"], "fields": fields})
@@ -1144,11 +1280,9 @@ def _apply_runtime() -> dict:
     return info
 
 
-# ---------------------------------------------------------------- 提示词真源
-# 提示词是**管线资产**，不是学科数据；真源就是 logs/knowledge/ 下的那几个 md
-# （core/kp_build.py 逐字提取里面的 ```text 代码块）。这里的读写是它们的
-# **唯一入口**：改前自动 .bak，写完回报新旧 sha256，好让"改了到底有没有生效"
-# 有据可查（产物里的 prompt_sha256 就是同一个口径）。
+# ---------------------------------------------------------------- 旧版提示词文件
+# 保留 logs/knowledge/ 下 MD 模板的整文件读写入口。设置窗口的功能页签
+# 通过 core/prompt_settings.py 保存单条覆盖。旧整文件写入仍先备份并回报新旧 sha256。
 def read_prompt_text(path) -> dict:
     p = Path(path)
     if not p.exists():

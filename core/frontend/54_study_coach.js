@@ -126,9 +126,10 @@ async function mountCoachTerms(){
         const {sections} = await api('/api/study-coach/terms?' + new URLSearchParams({chapter:key}));
         if (!current() || version !== request) return;
         box.innerHTML = sections.map(section=>`<div class="coach-side-item">
-          <strong>${mdInline(section.title)}</strong><div>${mdToHtml(section.body)}</div>
+          <strong>${mdInline(section.title)}</strong>${coachLessonText(section)}
           ${section.refs?.length ? `<div class="coach-refs">${coachSourceMarkup(section.refs)}</div>` : ''}</div>`).join('');
         bindCoachSources(box);
+        coachLinkTextbookPages(box,key);
       } catch(error){
         if (current() && version === request) box.textContent = '读取名词解释失败：' + error.message;
       }
@@ -240,17 +241,19 @@ async function openCoachReader(chapter,kind,start=0,documentId=0,exact=false){
     [...group.children].map(([label,child])=>`<details open><summary>${esc(label)}</summary>${paintToc(child)}</details>`).join('');
   toc.innerHTML=paintToc(groups);
   const drafts = new Map(), revealed=new Set();
+  const pageConvention=coachTextbookPageConvention(sections);
   function paint(index){
     const section = sections[index];
     toc.querySelectorAll('[data-coach-section]').forEach(button=>
       button.setAttribute('aria-current',Number(button.dataset.coachSection)===index?'true':'false'));
     article.innerHTML=`<h3>${esc(section.title)}</h3>
-      <div class="coach-text">${mdToHtml(section.body)}</div>
+      ${coachLessonText(section)}
       ${kind==='selftest' ? `<label>你的答案 <textarea id="coach-attempt" rows="4"></textarea></label>
         <button type="button" class="ghost" id="coach-reveal">对照参考答案</button>
         <div id="coach-solution" ${revealed.has(index)?'':'hidden'}>${mdToHtml(section.answer)}</div>` : ''}
       <div class="coach-refs" aria-label="引用来源">${coachSourceMarkup(section.refs)}</div>`;
     bindCoachSources(article);
+    coachLinkTextbookPages(article,output.chapter,pageConvention);
     article.scrollTop=0;
     if(kind==='selftest'){
       const input=$('#coach-attempt',article), reveal=$('#coach-reveal',article);
@@ -309,6 +312,7 @@ function coachLectureToc(sections, indices, title){
 }
 
 function coachLecturePages(section){
+  if (section.section_kind === 'memory') return [];
   if (section.slide) return [section.slide];
   const pages = new Map();
   for (const ref of section.refs || []){
@@ -324,20 +328,22 @@ function coachLecturePages(section){
 
 function mountCoachLecture(output, sections, start){
   const restoring = UI_PERSIST.restoring;
+  const pageConvention=coachTextbookPageConvention(sections);
   if (!restoring) evPopClose();
   const popup = evPopEl();
   popup.dataset.kpPop = '1';
   popup.classList.add('mmkp-has-side', 'mmkp-has-teach', 'coach-kp-popup');
   const indices = sections.flatMap((section,i)=>['terms','exam'].includes(section.section_kind) ? [] : [i]);
+  const examIndices = sections.flatMap((section,i)=>section.section_kind === 'exam' ? [i] : []);
   const wanted = typeof start === 'string' ? sections.findIndex(section=>section.point_id === start) : start;
   if (typeof start === 'string' && wanted < 0) toast('这条笔记对应的知识点已更新，已打开原章节。');
   let index = indices.includes(wanted) ? wanted : (indices[0] ?? -1);
   const selectedPages = new Map();
   let showSlide = true;
+  let readingExam = false;
+  let lectureScroll = 0;
   const chosen = sections[wanted]?.section_kind;
-  let side = chosen === 'terms' || chosen === 'exam' ? chosen :
-    sections.some(section=>section.section_kind==='exam') ? 'exam' : 'terms';
-  if (!indices.length || chosen === 'exam' || chosen === 'terms') popup.classList.add('mm-teach-open');
+  if (chosen === 'terms' || (!indices.length && !examIndices.length)) popup.classList.add('mm-teach-open');
   evPopMount(null, `<div class="mmkp-shell">
     <aside class="mmkp-side" id="coach-toc"><nav aria-label="章节目录">
       <div class="mms-ttl">章节目录</div>
@@ -348,14 +354,15 @@ function mountCoachLecture(output, sections, start){
       <div class="ph"><div class="src"><div class="loc" id="coach-point-title"></div>
         <div class="hdg">${esc(output.title)}</div></div>
         <button class="mmkp-toggle" id="coach-treebtn" aria-expanded="false">目录</button>
-        <button class="mmkp-teachbtn" id="coach-sidebtn" aria-expanded="false">考点与名词</button>
+        <button type="button" class="ghost" id="coach-exam-btn" aria-controls="mmkp-body">考点聚焦</button>
+        <button class="mmkp-teachbtn" id="coach-sidebtn" aria-expanded="false" aria-controls="coach-supplements">名词解释</button>
         <button class="pclose" id="coach-close-reader" aria-label="关闭知识点窗口">✕</button>
       </div>
       <div class="pbody" id="mmkp-body"></div>
-      <footer class="pf">
+      <footer class="pf" id="coach-lecture-footer">
         <div class="coach-kp-nav"><button class="ghost" id="mmkp-prev">‹ 上一知识点</button>
           <button class="ghost" id="mmkp-next">下一知识点 ›</button><span class="pmeta" id="coach-order"></span></div>
-        <div class="coach-kp-actions" ${indices.length?'':'hidden'}>
+        <div class="coach-kp-actions">
           <button class="ghost" id="mmkp-note">记入笔记</button>
           <button class="ghost" id="mmkp-notes">查看笔记</button>
           <button class="ghost" id="mmkp-links-btn">知识联系</button>
@@ -364,32 +371,27 @@ function mountCoachLecture(output, sections, start){
         </div>
       </footer>
     </div>
-    <aside class="mmkp-teach" id="coach-supplements">
-      <div class="mteach-h"><b>本章考点与名词</b>
+    <aside class="mmkp-teach" id="coach-supplements" aria-label="名词解释">
+      <div class="mteach-h"><b>名词解释</b>
         <button class="mteach-x" id="coach-side-close" aria-label="收起右侧栏">✕</button></div>
-      <div class="coach-side-tabs" role="group" aria-label="章节补充">
-        <button class="ghost" data-coach-side="exam">考点聚焦</button>
-        <button class="ghost" data-coach-side="terms">名词解释</button>
-      </div>
       <div id="coach-side-body"></div>
     </aside></div>`);
   const get = selector => $(selector,popup);
   const body = get('#mmkp-body'), tree = get('#coach-toc'), sideBody = get('#coach-side-body');
-  const treeBtn = get('#coach-treebtn'), sideBtn = get('#coach-sidebtn');
+  const treeBtn = get('#coach-treebtn'), sideBtn = get('#coach-sidebtn'), examBtn = get('#coach-exam-btn');
   function showSide(name, open){
     popup.classList.toggle(name, open);
     treeBtn.setAttribute('aria-expanded', String(popup.classList.contains('mm-tree-open')));
     sideBtn.setAttribute('aria-expanded', String(popup.classList.contains('mm-teach-open')));
   }
   function paintSide(focus=-1){
-    const label = side === 'exam' ? '考点聚焦' : '名词解释';
-    const selected = sections.flatMap((section,i)=>section.section_kind===side ? [{section,i}] : []);
-    popup.querySelectorAll('[data-coach-side]').forEach(btn=>btn.setAttribute('aria-pressed',String(btn.dataset.coachSide===side)));
+    const selected = sections.flatMap((section,i)=>section.section_kind==='terms' ? [{section,i}] : []);
     sideBody.innerHTML = selected.length ? selected.map(({section,i})=>`<details class="coach-side-item" ${focus===i?'open':''}>
-      <summary>${mdInline(section.title)}</summary><div>${mdToHtml(section.body)}
+      <summary>${mdInline(section.title)}</summary><div>${coachLessonText(section)}
       ${section.refs?.length ? `<div class="coach-refs">${coachSourceMarkup(section.refs)}</div>` : ''}</div></details>`).join('')
-      : `<p class="small muted">本章还没有${label}。</p>`;
+      : '<p class="small muted">本章还没有名词解释。</p>';
     bindCoachSources(sideBody);
+    coachLinkTextbookPages(sideBody,output.chapter,pageConvention);
     if (focus >= 0) $('details[open]',sideBody)?.scrollIntoView({block:'nearest'});
   }
   function notePanel(action, point){
@@ -397,14 +399,17 @@ function mountCoachLecture(output, sections, start){
     const panel = body.querySelector('#mmkp-noteedit:not([hidden]), #mmkp-notelist:not([hidden])');
     panel?.scrollIntoView({block:'nearest'});
   }
-  function paint(pos){
-    index = pos;
+  function paint(pos, exam=false){
+    readingExam = exam;
+    if (!exam) index = pos;
     const section = sections[pos];
     const seq = indices.indexOf(pos);
     get('#mmkp-prev').disabled = seq <= 0;
     get('#mmkp-next').disabled = seq < 0 || seq >= indices.length-1;
     get('#coach-order').textContent = seq >= 0 ? `${seq+1} / ${indices.length}` : '';
-    get('#coach-point-title').textContent = section?.title || '本章精讲';
+    get('#coach-point-title').textContent = exam ? '考点聚焦' : (section?.title || '本章精讲');
+    get('#coach-lecture-footer').hidden = exam || !section;
+    examBtn.textContent = exam ? '返回精讲' : '考点聚焦';
     popup.dataset.kp = section?.point_id || '';
     MMPOP.anchor = null;
     MMPOP.docId = output.document_id;
@@ -421,8 +426,25 @@ function mountCoachLecture(output, sections, start){
       }
     });
     uiRememberPopup({type:'coach', chapter:output.chapter, kind:'lecture', point:section?.point_id || pos});
+    if (exam){
+      body.innerHTML = examIndices.length ? `<article id="coach-exam-reading">${examIndices.map(i=>{
+        const item = sections[i];
+        return `<div class="coach-exam-section" id="coach-exam-section-${i}">
+          <h3>${mdInline(item.title)}</h3>
+          ${coachLessonText(item)}
+          ${item.refs?.length ? `<div class="coach-refs" aria-label="引用来源">${coachSourceMarkup(item.refs)}</div>` : ''}
+        </div>`;
+      }).join('')}</article>` : '<p class="small muted">本章还没有考点聚焦。</p>';
+      body.scrollTop = 0;
+      if (pos !== examIndices[0]){
+        get('#coach-exam-section-' + pos)?.scrollIntoView({block:'start'});
+      }
+      bindCoachSources(body);
+      coachLinkTextbookPages(body,output.chapter,pageConvention);
+      return;
+    }
     if (!section){
-      body.innerHTML = '<p class="small muted">已生成的考点与名词在右侧，可按条目展开。</p>';
+      body.innerHTML = '<p class="small muted">本章还没有精讲正文。</p>';
       return;
     }
     const refs = section.refs || [];
@@ -436,10 +458,11 @@ function mountCoachLecture(output, sections, start){
         ${pages.length > 1 ? `<label class="coach-page-select">原页 <select id="coach-page-select">${pages.map((ref,i)=>
           `<option value="${i}" ${ref===source?'selected':''}>${esc(ref.name)} · 第 ${esc(ref.start)} 页</option>`).join('')}</select></label>` : ''}
         <div class="coach-slide-preview" id="coach-slide-preview"></div></details>` : ''}
-      <div class="coach-text">${mdToHtml(section.body)}</div>
+      ${coachLessonText(section)}
       ${refs.length ? `<details class="kpmore"><summary>引用来源</summary><div class="coach-refs">${coachSourceMarkup(refs)}</div></details>` : ''}
       <div id="mmkp-links" hidden></div><div id="mmkp-noteedit" hidden></div><div id="mmkp-notelist" hidden></div>`;
     bindCoachSources(body);
+    coachLinkTextbookPages(body,output.chapter,pageConvention);
     body.scrollTop=0;
     get('#mmkp-links-btn').textContent = '知识联系';
     get('#mmkp-note').onclick = ()=>notePanel(mmNoteEdit,point);
@@ -487,13 +510,24 @@ function mountCoachLecture(output, sections, start){
     showSide('mm-teach-open',open);
   };
   get('#coach-side-close').onclick=()=>showSide('mm-teach-open',false);
-  popup.querySelectorAll('[data-coach-side]').forEach(btn=>btn.onclick=()=>{
-    side=btn.dataset.coachSide;
-    paintSide();
-  });
+  examBtn.onclick=()=>{
+    showSide('mm-tree-open',false);
+    showSide('mm-teach-open',false);
+    if (readingExam){
+      paint(index);
+      body.scrollTop = lectureScroll;
+    } else {
+      lectureScroll = body.scrollTop;
+      paint(examIndices[0] ?? -1, true);
+    }
+  };
   showSide('mm-teach-open',popup.classList.contains('mm-teach-open'));
-  paint(index);
-  paintSide(chosen ? wanted : -1);
+  if (chosen === 'exam' || (index < 0 && examIndices.length && chosen !== 'terms')){
+    paint(chosen === 'exam' ? wanted : examIndices[0], true);
+  } else {
+    paint(index);
+  }
+  paintSide(chosen === 'terms' ? wanted : -1);
   mmKpScrollGuard(popup);
 }
 

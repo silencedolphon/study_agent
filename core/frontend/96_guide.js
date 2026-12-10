@@ -21,10 +21,10 @@ const GUIDE = {
       coach:{title:'生成课件精讲',target:'#nav [data-v="console"]',text:'在操作台告诉主代理要精讲哪份课件。完成后，回到知识点页查看学习导图。'}},
     {title:'查看课件导图', view:'kps', target:'#mm-box', text:'选好课件后，点“展开导图”旁的箭头可展开整张导图，再点知识点名称即可打开详情；再次点击箭头可收起。更多操作里保留资料和导图的改名入口。教材总结和名词解释也在知识点页中。',
       coach:{title:'查看课件精讲',text:'在学习导图选择一份课件精讲，展开导图后点节点阅读讲义。操作台生成的名词解释可以在下方按章节查看。'}},
-    {title:'开始复习', target:'#nav [data-v="review"]', text:'进入复习页后，选择课件开始自测，再按知识点、笔记和重点名词逐步回顾。复习安排也可以在页面日历中查看。'},
+    {title:'开始复习', target:'#nav [data-v="review"]', text:'进入复习页后，选择课件开始填空自测。提交后可以查看熟悉度和近期变化，从薄弱知识点直接跳回讲义。'},
     {title:'教材预习', view:'preview', target:'#view .pv-top', text:'在“教材预习”中选择教材和章节，查看预习重点与自测题；批量预习入口也在页面上方。'},
     {title:'错题与笔记', target:'#nav', text:'错题页用于回看答错的题目，笔记页集中查看学习过程中保存的笔记；总览汇总学习进度。'},
-    {title:'设置与帮助', target:'#set-btn', text:'设置里可以调整模型、密钥、各管线开关和显示选项。下次需要帮助时，再从“设置 → 新手指引”打开本说明。'}
+    {title:'设置与帮助', target:'#set-btn', text:'设置里可以调整字体、公式大小、操作台参数及各功能的提示词。下次需要帮助时，再从“设置 → 新手指引”打开本说明。'}
   ]
 };
 
@@ -32,20 +32,13 @@ function guideNode(id){ return document.getElementById(id); }
 
 async function startUserGuide(){
   if (GUIDE.active) return;
-  const dirty = (typeof setCollect === 'function' && SET && $('#setmodal')?.classList.contains('on'))
-    ? Object.keys(setCollect()).length : 0;
-  if (dirty){
-    const ok = await confirmBox('有未保存的设置改动',
-      `当前有 ${dirty} 项设置尚未保存。打开新手指引会关闭设置窗口，这些改动会丢失。仍要继续吗？`);
-    if (!ok) return;
-  }
+  if (!closeSettings()) return;
   GUIDE.returnView = CURRENT || 'overview';
   GUIDE.returnScrollX = window.scrollX;
   GUIDE.returnScrollY = window.scrollY;
   GUIDE.moreWasOpen = !!document.querySelector('#nav-more')?.open;
   GUIDE.index = 0;
   GUIDE.active = true;
-  closeSettings();
   const layer = guideNode('guide-layer');
   if (!layer) { GUIDE.active = false; return; }
   layer.classList.add('on');

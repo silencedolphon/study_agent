@@ -51,3 +51,4 @@ def propose_grid(data):
     return {"status": "grid_candidate", "cells": mapping, "ocr_size_hw": data["size"],
             "reason": "regular_numeric_grid_requires_source",
             "unobserved_slots": sum(cell is None for row in mapping for cell in row)}
+

@@ -63,7 +63,6 @@ function subjToggle(e){
 //   DOCS_TAB   资料页分栏（新库只有默认目录，停在"题库与笔记"只会看到空）
 //   _progTimer 入库进度轮询 + 进度条 DOM（旧库的进度不该出现在新库页面上）
 //   BATCH      批量入库面板（卡 C-0037）：文件清单 / 选中集 / 计时器
-//   KPB        一键整理面板（卡 C-0035 / C-0038）：清单 / 选中集 / 两个计时器
 //   MINDMAP    导图（卡 C-0034）：当前文档 id / 展开状态 / 节点下标索引
 //   MMPOP      导图知识点浮层的锚点与页号
 // 刻意**不动**的：
@@ -81,10 +80,8 @@ function subjResetFrontend(){
 
   try { batchDismiss(); } catch(e){}
 
-  if (KPB.timer){ clearInterval(KPB.timer); KPB.timer = null; }
-  if (KPB.batchTimer){ clearInterval(KPB.batchTimer); KPB.batchTimer = null; }
-  KPB.docs = []; KPB.sel = null;
-
+  MINDMAP.mode = 'courseware';
+  BOOKKP.docId = 0; BOOKKP.chapter = 0;
   MINDMAP.docId = 0; MINDMAP.open = {}; MINDMAP.nodes = {};
   MMPOP.kp = null; MMPOP.anchor = null; MMPOP.page = 0;
 
@@ -280,12 +277,6 @@ window.deleteDoc=deleteDoc; window.deleteRaw=deleteRaw; window.openCleanup=openC
 // （理由与上面一批相同）。学科那条走 `subjPaint` 里的直接引用，不在此列。
 window.renameRawFile=renameRawFile; window.renameDocTitle=renameDocTitle;
 window.renameArtifactTitle=renameArtifactTitle;
-// 分享包（卡 C-0080）：这些按钮都写在 innerHTML 的 onclick 字符串里，
-// 必须显式挂到 window 上（与上面一批同理）。
-window.openShareExport=openShareExport; window.openShareImport=openShareImport;
-window.shareExportStart=shareExportStart; window.shareImportStart=shareImportStart;
-window.sharePickZip=sharePickZip; window.sharePickFromDir=sharePickFromDir;
-window.shareInspect=shareInspect;
 window.delMistakes=delMistakes; window.delSelectedMistakes=delSelectedMistakes;
 window.askSample=askSample; window.clearChat=clearChat; window.sendChat=sendChat;
 window.evPopClose=evPopClose;

@@ -14,6 +14,14 @@ async function viewKps(){
   if (!pageSubject || SUBJ.cur !== pageSubject || CURRENT !== 'kps') return;
   if (KP_PAGE_SUBJECT !== pageSubject) COACH_MAP.chapter = '';
   KP_PAGE_SUBJECT = pageSubject;
+  if (MINDMAP.mode === 'textbook'){
+    $('#view').innerHTML = `<div class="card"><h2>教材总结</h2>
+      <button class="ghost" id="book-summary-back">返回知识点</button>
+      <div id="book-kp-panel"></div></div>`;
+    $('#book-summary-back').onclick = () => { MINDMAP.mode = 'courseware'; viewKps(); };
+    await mountTextbookKnowledge();
+    return;
+  }
   const rows = kps.map(k => {
     const cls = k.mastery>=.75?'ok':(k.mastery>=.4?'warn':'bad');
     return `<tr><td><input type="checkbox" class="kp-del-ck" value="${k.id}" aria-label="选择 ${esc(k.name)}"></td>
@@ -25,7 +33,7 @@ async function viewKps(){
       <td class="small muted">${k.due_at?fmtTime(k.due_at):'未排期'}</td>
     </tr>`;}).join('');
   $('#view').innerHTML = `
-    ${coach.enabled ? coachMapCard() : mindmapCard() + kpBuildCard()}
+    ${coach.enabled ? coachMapCard() : mindmapCard()}
     ${termsCard(coach.enabled)}
     ${kps.length ? `<div class="card">
       <h2>知识点 · ${kps.length} 个</h2>
@@ -37,7 +45,6 @@ async function viewKps(){
     mountCoachTerms();
     mountCoachMapList(coach.outputs);
   } else {
-    bindKpBuild();
     mountTerms();
     mountMindmap();
   }
@@ -56,502 +63,6 @@ async function deleteSelectedKnowledge(){
   } catch(e) { toast('删除失败：' + e.message); }
 }
 
-// ---------------- 批量整理知识点（卡 C-0038：多选课件 + 多管线并发） ----------------
-//
-// 人要求：「在"知识点"页签添加批量整理知识点的功能：可选择知识库中的多个课件整理知识点。
-// 同样尝试多个管线同时跑以提高整理效率」。
-//
-// 这一屏管两件事：**发起**（弹窗里勾多份 + 并发数 + 合计预估 + 花钱前确认）与
-// **观察**（总体 N/M + 每份状态 + 失败原因 + 单独重试）。
-// 真正的并发、失败隔离、进度分离全在 `core/kp_batch.py`（线程池 + per-task 状态），
-// 前端只负责显示——管线一行都不在这里重写（命令行 `tools/kp_build.py` 同源）。
-//
-// ⚠ 卡片上并排两条进度：`#kp-batch-progress`（批量，本卡）与 `#kp-build-progress`
-//   （单份后台线程，卡 C-0035）。两者互斥，谁 active 显示谁；合成一条会互相盖掉
-//   ——这正是"进度分离"要解决的问题（见 core/kp_batch.py 头部）。
-const KPB = { timer: null, batchTimer: null, docs: [], sel: null, thr: 2.0 };
-
-function kpBuildCard(){
-  return `<div class="card" style="margin-top:14px">
-    <h2>整理知识点</h2>
-    <div class="small muted" style="margin-bottom:10px">选择课件，生成可复习的知识点。开始前会显示预计费用。</div>
-    <div id="kp-batch-progress"></div>
-    <div id="kp-build-progress"></div>
-    <div class="row">
-      <button class="act" id="kp-build-open">整理课件知识点</button>
-      <span class="small muted" id="kp-build-state"></span>
-    </div>
-  </div>`;
-}
-
-function bindKpBuild(){
-  const b = $('#kp-build-open'); if (!b) return;
-  b.onclick = openKpBuild;
-  // 进这一页时若已有任务在跑（或刚跑完），把进度接上，别让人以为没反应
-  kpProbe();
-}
-
-async function kpProbe(){
-  const st = $('#kp-build-state');
-  let activeText = '';
-  // 批量（本卡）
-  try {
-    const b = await api('/api/kp-build/batch/progress');
-    if (b && (b.active || b.status)) {
-      renderKpBatch(b);
-      if (b.active) watchKpBatch();
-      if (b.active) activeText = `批量整理进行中：完成 ${b.n_done}/${b.n_total}…`;
-    }
-  } catch(e){}
-  // 单份（卡 C-0035 的后台线程）：与批量互斥，但页面刷新后要把状态接回来
-  try {
-    const p = await api('/api/kp-build/progress');
-    if (p && (p.active || p.status)) {
-      renderKpProgress(p);
-      if (p.active) watchKpProgress();
-      if (p.active) activeText = '有一个单份整理任务正在跑…';
-    }
-  } catch(e){}
-  // 任务结束后清掉上次留下的“正在跑”字样；失败状态仍由进度卡显示。
-  if (st) st.textContent = activeText;
-}
-
-// 状态 → 徽章文案/颜色（与后端 kp_batch 的状态机一一对应）
-const KPB_ST = {
-  waiting:   ['等待',   ''],
-  running:   ['进行中', 'warn'],
-  done:      ['完成',   'ok'],
-  partial:   ['部分完成', 'warn'],
-  remote_unknown: ['结果未知', 'warn'],
-  failed:    ['失败',   'bad'],
-  cancelled: ['已取消', 'warn'],
-  skipped:   ['跳过',   ''],
-};
-
-function kpbTaskRow(t){
-  const st = KPB_ST[t.status] || [t.status, ''];
-  const badge = `<span class="badge ${st[1]}">${st[0]}</span>`;
-  const prog = t.status === 'running'
-    ? `<span class="muted">${esc(t.stage || '')}${
-        t.kp_total ? ` · 第 ${Math.min((t.kp_done||0)+1, t.kp_total)}/${t.kp_total} 条` : ''}</span>`
-    : (t.status === 'done'
-        ? `<span class="muted">${t.kp_actual || t.kp_done || 0} 条 · 覆盖 ${t.pages_covered || 0} 页 · ${
-            t.status_note ? esc(t.status_note) + ' · ' : ''}CNY${(t.cost_cny||0).toFixed(4)} · ${
-            _fmtDur(t.elapsed)}</span>`
-        : (t.status === 'waiting'
-            ? '<span class="muted">排队等待中…</span>'
-            : `<span class="muted">${esc(t.status_note || '')}</span>`));
-  const err = (t.status === 'failed')
-    ? `<div class="small" style="color:var(--bad);margin-top:2px">原因：${esc(t.error||'未知')}</div>` : '';
-  const cur = (t.status === 'running' || t.status === 'done')
-    ? `<div class="pbar${t.status === 'running' ? ' active' : ''}" style="height:6px;margin-top:5px">
-         <i style="width:${t.percent||0}%"></i></div>` : '';
-  return `<div style="padding:7px 2px;border-bottom:1px solid #232833">
-    <div class="row" style="gap:8px;align-items:baseline;flex-wrap:wrap">
-      ${badge}
-      <b style="flex:1;min-width:0">${esc(t.title || ('doc#' + t.doc_id))}</b>
-      <span class="small muted">${t.n_pages} 页 / 末级 ${t.n_leaf_pages}</span>
-      ${prog}
-    </div>${err}${cur}
-    ${(t.log_tail && t.log_tail.length && t.status === 'running')
-      ? `<div class="small muted" style="margin-top:3px;white-space:pre-wrap">${
-          esc(t.log_tail[t.log_tail.length-1])}</div>` : ''}
-  </div>`;
-}
-
-function kpbRetryHtml(p){
-  const fails = (p.tasks||[]).filter(t => t.status === 'failed');
-  if (!fails.length || p.active) return '';
-  return `<div class="row" style="margin-top:10px">
-    <button class="act" id="kpb-retry">重试失败的 ${fails.length} 份</button>
-    <span class="small muted">重试只跑这几份，已完成的份不受影响</span>
-  </div>`;
-}
-
-function renderKpBatch(p){
-  const box = $('#kp-batch-progress');
-  if (!box) return;
-  if (!p || (!p.active && !p.status)) { box.innerHTML = ''; return; }
-  const pv = p.percent || 0;
-  const tail = p.active
-    ? `<span class="muted">已用 ${_fmtDur(p.elapsed)}</span>`
-    : (p.status === 'done'
-        ? `<span class="badge ok">完成</span><span class="muted">用时 ${_fmtDur(p.elapsed)}</span>`
-        : (p.status === 'cancelled'
-            ? `<span class="badge warn">已取消</span>`
-            : (p.status === 'partial'
-                ? `<span class="badge warn">部分完成</span><span class="muted">有效结果已保留，未完成部分可续跑${p.error ? '：' + esc(p.error) : ''}</span>`
-                : (p.status === 'remote_unknown'
-                    ? `<span class="badge warn">结果未知</span><span class="muted">请求可能已发出，本次不会自动重发；请人工核对后再操作${p.error ? '：' + esc(p.error) : ''}</span>`
-                    : `<span class="badge bad">有失败</span><span class="muted">${esc(p.error||'')}</span>`))));
-  const rows = (p.tasks||[]).map(kpbTaskRow).join('');
-  const stBtn = p.active
-    ? `<button class="ghost" id="kpb-cancel" style="margin-left:8px">取消未开始的份</button>` : '';
-  box.innerHTML = `
-    <div class="pwrap">
-      <div class="phead">
-        <b>${esc(p.label || '批量整理知识点')}</b>
-        <span class="muted">完成 ${p.n_done||0}/${p.n_total||0}${
-          p.n_failed ? ` · 失败 ${p.n_failed}` : ''}${
-          p.n_running ? ` · 进行中 ${p.n_running}` : ''}${
-          p.n_waiting ? ` · 等待 ${p.n_waiting}` : ''}</span>
-        <span style="flex:1"></span>
-        <span class="muted">并发 ${p.max_workers} · 已花 CNY${(p.cost_cny||0).toFixed(4)}${
-          p.est_cost_cny ? ` / 预估上限 CNY${p.est_cost_cny.toFixed(4)}` : ''}</span>${tail}${stBtn}
-      </div>
-      <div class="pbar${p.active ? ' active' : ''}"><i style="width:${pv}%"></i></div>
-      <div class="pfoot">
-        <span class="muted">总体进度</span><span style="flex:1"></span><b>${pv}%</b>
-      </div>
-      <div style="margin-top:8px">${rows}</div>
-      ${kpbRetryHtml(p)}
-    </div>`;
-  const rb = $('#kpb-retry'); if (rb) rb.onclick = () => kpbRetryFailed(p);
-  const cb = $('#kpb-cancel');
-  if (cb) cb.onclick = async () => {
-    try { const r = await api('/api/kp-build/batch/cancel', {method:'POST',
-      headers:{'Content-Type':'application/json'}, body:'{}'});
-      toast(r.cancelled ? `已请求取消（未开始的 ${r.pending} 份作废）` : (r.error||'取消失败'));
-    } catch(e){ toast('取消失败：' + e.message); }
-  };
-}
-
-function kpbRetryFailed(p){
-  const ids = (p.tasks||[]).filter(t => t.status === 'failed').map(t => t.doc_id);
-  if (!ids.length) return;
-  kpbSubmit(ids, {force:false});
-}
-
-function watchKpBatch(){
-  if (KPB.batchTimer) return;
-  const tick = async () => {
-    try {
-      const p = await api('/api/kp-build/batch/progress');
-      renderKpBatch(p);
-      if (!p.active) {
-        clearInterval(KPB.batchTimer); KPB.batchTimer = null;
-        const st = $('#kp-build-state'); if (st) st.textContent = '';
-        if (p.status === 'done') {
-          toast(`批量整理完成：${p.n_done}/${p.n_total} 份 · 共 ${p.tasks.reduce(
-            (a,t)=>a+(t.kp_actual||0),0)} 条 · 花费 CNY${(p.cost_cny||0).toFixed(4)}`);
-        } else if (p.n_failed) {
-          toast(`批量整理结束：${p.n_failed} 份失败，可在进度条里点「重试失败的 N 份」`);
-        }
-        // 跑完刷新清单缓存（已有总结/可续跑的状态变了）
-        try { await api('/api/kp-build/batch/options'); } catch(e){}
-        const box = $('#kp-batch-progress');
-        if (box) setTimeout(() => { box.innerHTML = ''; }, 12000);
-      }
-    } catch(e) {
-      clearInterval(KPB.batchTimer); KPB.batchTimer = null;
-    }
-  };
-  tick();
-  KPB.batchTimer = setInterval(tick, 1500);
-}
-
-// ---------------- 批量整理：选择弹窗 ----------------
-function kpbRow(x){
-  const checked = KPB.sel.has(x.doc_id) ? 'checked' : '';
-  // 卡 C-0050：产物状态由后端按 `meta.pipeline_version` 判（none / legacy /
-  // incomplete / v2）——旧格式在页签上**不显示**了，这里必须说得出原因。
-  const ast = x.artifact_state || 'none';
-  const tag = x.already_done
-    ? '<span class="badge ok">已完成</span>'
-    : ((ast === 'legacy' || ast === 'incomplete')
-        ? '<span class="badge warn">旧格式，需重新整理</span>'
-        : (ast === 'v2' ? '<span class="badge warn">未完成（可续跑）</span>'
-                        : '<span class="badge">未整理</span>'));
-  const note = x.already_done
-    ? `<span style="color:var(--ok)">${esc(x.done_note||'')}</span>`
-    : (x.has_summary
-        ? `<span style="color:var(--warn)">${esc(x.done_note||'')}</span>`
-        : '<span class="muted">还没有总结</span>');
-  return `<label class="row" style="gap:10px;align-items:flex-start;padding:7px 10px;
-      border-bottom:1px solid #232833;cursor:pointer">
-    <input type="checkbox" class="kpb-cb" data-doc="${x.doc_id}" ${checked} style="margin-top:4px">
-    <span style="flex:1;min-width:0">
-      <b>${esc(x.title)}</b>
-      <span class="small muted">doc#${x.doc_id} · ${x.n_pages} 页 / 末级 ${x.n_leaf_pages}${
-        x.in_library ? '' : ' · ⚠ 已不在库'}</span> ${tag}
-      <div class="small muted">预计 ${x.kp_min}~${x.kp_max} 条 · 预估 CNY${
-        (x.est_cost_cny||0).toFixed(4)}（上界，按每页一条算 ${x.est_calls} 次调用）· ${note}</div>
-    </span>
-  </label>`;
-}
-
-function kpbPaintList(){
-  const list = $('#kpb-list'); if (!list) return;
-  const onlyUndone = !!($('#kpb-undone') && $('#kpb-undone').checked);
-  const rows = KPB.docs.filter(x => !onlyUndone || !x.has_summary);
-  list.innerHTML = rows.length ? rows.map(kpbRow).join('')
-    : '<div class="small muted" style="padding:12px">没有符合条件的课件。</div>';
-  list.querySelectorAll('.kpb-cb').forEach(cb => {
-    cb.onchange = () => {
-      const id = parseInt(cb.dataset.doc);
-      if (cb.checked) KPB.sel.add(id); else KPB.sel.delete(id);
-      kpbPaintSum();
-    };
-  });
-}
-
-function kpbSelDocs(){
-  return KPB.docs.filter(x => KPB.sel.has(x.doc_id));
-}
-
-function kpbPaintSum(){
-  const el = $('#kpb-sum'); if (!el) return;
-  const sel = kpbSelDocs();
-  const skipDone = !!($('#kpb-skip') && $('#kpb-skip').checked);
-  const force = !!($('#kpb-force') && $('#kpb-force').checked);
-  const willRun = sel.filter(x => !(skipDone && x.already_done && !force));
-  const skipped = sel.length - willRun.length;
-  const est = willRun.reduce((a,x)=>a + (x.est_cost_cny||0), 0);
-  const kmin = willRun.reduce((a,x)=>a + (x.kp_min||0), 0);
-  const kmax = willRun.reduce((a,x)=>a + (x.kp_max||0), 0);
-  const thr = KPB.thr;
-  const over = est > thr;
-  el.innerHTML = `<div class="card" style="background:var(--panel2)"><div class="small muted"
-      style="line-height:1.95">
-    已选 <b>${sel.length}</b> 份${
-      skipped ? `，其中 <b>${skipped}</b> 份已完成会被跳过（不花钱）` : ''} ·
-    实际要跑 <b>${willRun.length}</b> 份<br>
-    预计条数：<b>${kmin} ~ ${kmax} 条</b>（合并得越多条数越少）·
-    预估花费合计：<b>CNY${est.toFixed(4)}</b>
-    <span class="muted">（上界：按每页一条算；合并掉的页不单独调用，真实只会更少）</span>
-    ${over ? `<br><span style="color:var(--warn)">⚠ 合计超过 CNY${thr.toFixed(2)} 阈值，
-      点「开始批量整理」会再弹一次确认</span>` : ''}
-    <br><span class="muted">整理结果会保存在本机，点节点即可查看</span>
-  </div></div>`;
-}
-
-async function openKpBuild(){
-  modal(`<h2>批量整理知识点</h2>
-    <div id="kpb-body"><div class="small muted">正在读可整理的课件…</div></div>
-    <div class="row" style="margin-top:16px">
-      <button class="ghost" onclick="closeModal()">关闭</button></div>`);
-  let d;
-  try { d = await api('/api/kp-build/batch/options'); }
-  catch(e){
-    $('#kpb-body').innerHTML =
-      `<div class="small" style="color:var(--bad)">读取失败：${esc(e.message)}</div>`;
-    return;
-  }
-  if (d.batch_running || d.single_running) {
-    $('#kpb-body').innerHTML = `<div class="small" style="color:var(--warn)">
-      ${d.batch_running ? '已有一个<b>批量</b>整理任务在跑' : '已有一个<b>单份</b>整理任务在跑'}
-      （同一时间只允许一个）。关掉本窗口就能看到进度条；等它结束后再来。</div>`;
-    return;
-  }
-  KPB.docs = (d.documents || []).filter(x => x.n_leaf_pages);
-  KPB.thr = parseFloat(d.confirm_threshold_cny || 2) || 2;
-  KPB.sel = new Set();
-  if (!KPB.docs.length){
-    $('#kpb-body').innerHTML = `<div class="small muted">
-      没有可整理的课件：先入库课件，再回来整理。整理只读库里的文本，
-      不需要入库导图。</div>`;
-    return;
-  }
-  const wmax = d.max_workers_max || 4;
-  const wdef = d.max_workers_default || 2;
-  let wopts = '';
-  for (let n = 1; n <= wmax; n++) {
-    wopts += `<option value="${n}"${n === wdef ? ' selected' : ''}>${n}</option>`;
-  }
-  $('#kpb-body').innerHTML = `
-    <div class="row" style="margin-top:10px;gap:14px;flex-wrap:wrap">
-      <label class="row" style="gap:6px"><input type="checkbox" id="kpb-undone">
-        只看未整理过的</label>
-      <label class="row" style="gap:6px"><input type="checkbox" id="kpb-skip" checked>
-        跳过已完成（不重复花钱）</label>
-      <label class="row" style="gap:6px"><input type="checkbox" id="kpb-force">
-        强制重跑（旧产物先自动备份）</label>
-      <label class="row" style="gap:6px">并发数
-        <select id="kpb-workers">${wopts}</select></label>
-      <label class="row" style="gap:6px">每份花费上限 CNY
-        <input id="kpb-cost" type="number" step="0.1" min="0.1" value="0.8" style="width:84px"></label>
-    </div>
-    <div class="row" style="margin-top:8px">
-      <button class="ghost" id="kpb-all">全选（当前列表）</button>
-      <button class="ghost" id="kpb-none">全不选</button>
-      <span class="small muted">并发越高越快，但更容易撞上模型限流；建议 2。</span>
-    </div>
-    <div id="kpb-list" style="margin-top:10px;max-height:44vh;overflow:auto;
-      border:1px solid #2a2f3a;border-radius:8px"></div>
-    <div id="kpb-sum" style="margin-top:10px"></div>
-    <div class="row" style="margin-top:12px">
-      <button class="act" id="kpb-go">开始批量整理</button>
-      <button class="ghost" id="kpb-clear"
-        title="删除选中课件的整理产物与备份（不可逆，会二次确认）">
-        清除选中课件的整理产物</button>
-      <button class="ghost" id="kpb-purge"
-        title="真删选中课件：库记录 + 切块 + 向量 + 知识点出处 + 四处产物，可选连 raw\ 原文件一起删（不可逆，会二次确认）"
-        style="color:var(--bad);border-color:#4a1f1c">
-        真删选中课件…</button>
-      <span class="small muted" id="kpb-tip">${esc(d.est_rule || '')}</span>
-    </div>`;
-  $('#kpb-undone').onchange = kpbPaintList;
-  $('#kpb-skip').onchange = kpbPaintSum;
-  $('#kpb-force').onchange = kpbPaintSum;
-  $('#kpb-all').onclick = () => {
-    KPB.docs.forEach(x => {
-      const onlyUndone = !!($('#kpb-undone') && $('#kpb-undone').checked);
-      if (!onlyUndone || !x.has_summary) KPB.sel.add(x.doc_id);
-    });
-    kpbPaintList(); kpbPaintSum();
-  };
-  $('#kpb-none').onclick = () => { KPB.sel.clear(); kpbPaintList(); kpbPaintSum(); };
-  // 卡 C-0050：清除选中课件的整理产物（不可逆；二次确认与确认框在 kpbClear 里）
-  const kc = $('#kpb-clear');
-  if (kc) kc.onclick = () => kpbClear();
-  // 卡 C-0084：真删选中课件（库 + 产物 + 可选原文件）。复用资料页那套预览/确认。
-  const kp = $('#kpb-purge');
-  if (kp) kp.onclick = () => kpbPurge();
-  $('#kpb-go').onclick = () => kpbSubmit(Array.from(KPB.sel), {
-    workers: parseInt(($('#kpb-workers')||{}).value || '2') || 2,
-    maxCost: parseFloat(($('#kpb-cost')||{}).value || '0.8') || 0.8,
-    skipDone: !!($('#kpb-skip') && $('#kpb-skip').checked),
-    force: !!($('#kpb-force') && $('#kpb-force').checked),
-  });
-  kpbPaintList();
-  kpbPaintSum();
-}
-
-// 「清除」（卡 C-0050，人拍板）：把选中课件的整理产物（思维导图结构 + 理解 +
-// 要点）与备份删掉，让它们回到"未整理"——**必须重新整理才能重建**。
-// 两道闸门：这里的 window.confirm + 后端的 confirm=true。不可逆的操作只靠前端
-// 一个对话框把关是不够的（接口能被直接调用）。
-// 只删 logs/knowledge/<doc_id>-末级知识点总结.json 与它的 .bak-*：
-// logs/outline/ 与数据库任何一张表都不动（后端 `api_kp_clear` 里逐条校验）。
-async function kpbClear(){
-  const expected_subject = KP_PAGE_SUBJECT;
-  if (!expected_subject) return toast('学科信息尚未加载，请刷新页面');
-  const sel = kpbSelDocs();
-  if (!sel.length){ toast('请先勾选至少一份课件'); return; }
-  const ids = sel.map(x => x.doc_id);
-  const lines = sel.slice(0, 8).map(x => '· ' + x.title).join('\n');
-  const more = sel.length > 8 ? `\n… 另有 ${sel.length - 8} 份` : '';
-  const ok = window.confirm(
-    `将清除这 ${sel.length} 份课件的整理产物（思维导图结构 + 理解 + 要点）及其备份：\n` +
-    lines + more + '\n\n' +
-    '⚠ 此操作不可逆：清除后页签回到"未整理"，必须重新整理才能重建。\n' +
-    '不会动入库结构，也不会写数据库任何一张表。\n\n确定清除？');
-  if (!ok) return;                       // 二次确认：点"取消"就什么都不做
-  const btn = $('#kpb-clear');
-  if (btn){ btn.disabled = true; btn.textContent = '清除中…'; }
-  try {
-    const r = await api('/api/kp-build/clear', {method:'POST',
-      headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({doc_ids: ids, confirm: true, expected_subject})});
-    const nf = (r.not_found || []).length;
-    const errs = (r.errors || []).length;
-    toast(`已清除 ${r.n_deleted} 个文件（${(r.deleted||[]).length} 份课件）` +
-          `${nf ? ` · ${nf} 份本来就没有产物` : ''}${errs ? ` · ${errs} 项失败` : ''}`);
-    // 清单里的"已完成/旧格式"状态变了：重取一次，并清空选中集合
-    KPB.sel = new Set();
-    try {
-      const d = await api('/api/kp-build/batch/options');
-      KPB.docs = (d.documents || []).filter(x => x.n_leaf_pages);
-    } catch(e){}
-    kpbPaintList(); kpbPaintSum();
-    // 页签那边当场刷新：人要看的就是"清完这几份变成未整理了"。
-    // 用 `mountMindmap()`（重取清单 + 重绘下拉 + 重画树）而不是只刷树——
-    // 清除会改掉"页数 / 节点数"，下拉项里那份摘要也得跟着变。
-    if (typeof mountMindmap === 'function' && $('#mm-tree')) mountMindmap();
-  } catch(e){
-    toast('清除失败：' + e.message);
-  } finally {
-    if (btn){ btn.disabled = false; btn.textContent = '清除选中课件的整理产物'; }
-  }
-}
-
-// 「真删选中课件」（卡 C-0084）：这一栏的清单来自**整理产物**，里面可能有
-// 「已不在库」的幽灵条目，所以这里先如实报一句"其中几份只剩产物"，再**复用
-// 资料页那一套确认面板**（openDocDelByIds → /api/docs/delete）——同一个动作
-// 在页面里只有一套预览、一套文案、两道闸门，不会长出两个行为不一致的实现。
-async function kpbPurge(){
-  const sel = kpbSelDocs();
-  if (!sel.length){ toast('请先勾选至少一份课件'); return; }
-  const ids = sel.map(x => x.doc_id);
-  const ghosts = sel.filter(x => x.in_library === false);
-  if (ghosts.length){
-    toast(`注意：选中的 ${sel.length} 份里有 ${ghosts.length} 份已不在库（只剩产物），`
-        + '它们只会被清掉产物文件');
-  }
-  if (typeof closeModal === 'function') closeModal();
-  // 与资料页同一套：先 dry_run 预览 → 弹窗选原文件留不留 → 再 confirm=true 真删
-  return openDocDelByIds(ids, KP_PAGE_SUBJECT);
-}
-
-async function kpbSubmit(docIds, opt){
-  opt = opt || {};
-  if (!docIds || !docIds.length){ toast('请先勾选至少一份课件'); return; }
-  const skipDone = opt.skipDone !== false;      // 重试失败项时默认沿用"跳过已完成"
-  const force = !!opt.force;
-  const workers = opt.workers || 2;
-  const maxCost = opt.maxCost || 0.8;
-  // 花钱前的**二次确认**：口径与后端一致（只算真要跑的那几份，跳过的不计）
-  const willRun = KPB.docs.filter(x => docIds.indexOf(x.doc_id) >= 0
-    && !(skipDone && x.already_done && !force));
-  const est = willRun.reduce((a,x) => a + (x.est_cost_cny||0), 0);
-  if (est > KPB.thr){
-    const ok = window.confirm(
-      `预估花费合计 CNY${est.toFixed(4)}（上界），超过 CNY${KPB.thr.toFixed(2)} 阈值。\n` +
-      `将整理 ${willRun.length} 份课件，实际花费通常低于上界（合并后调用更少）。\n\n确定开始？`);
-    if (!ok) return;
-  }
-  const btn = $('#kpb-go');
-  if (btn){ btn.disabled = true; btn.textContent = '启动中…'; }
-  try {
-    const r = await api('/api/kp-build/batch', {method:'POST',
-      headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({doc_ids: docIds, max_workers: workers, max_cost: maxCost,
-                            skip_done: skipDone, force: force, confirm: est > KPB.thr})});
-    closeModal();
-    go('kps');
-    toast(`已开始批量整理：${r.n_run} 份 · 并发 ${r.max_workers}` +
-          `${r.n_skip ? `（跳过已完成 ${r.n_skip} 份）` : ''}`);
-    watchKpBatch();
-  } catch(e){
-    toast('启动失败：' + e.message);
-    if (btn){ btn.disabled = false; btn.textContent = '开始批量整理'; }
-  }
-}
-
-// ---------------- 单份整理：进度（卡 C-0035，保留兼容） ----------------
-function renderKpProgress(p){
-  renderProgress(p, '#kp-build-progress');
-}
-
-async function pollKpProgress(){
-  try {
-    const p = await api('/api/kp-build/progress');
-    renderKpProgress(p);
-    if (p.active) return true;
-    const st = $('#kp-build-state');
-    if (st && st.textContent === '有一个单份整理任务正在跑…') st.textContent = '';
-    const box = $('#kp-build-progress');
-    if (p.status === 'done') {
-      toast(`整理完成：${p.kp_done || 0} 条 · 花费 CNY${(p.cost_cny || 0).toFixed(4)}｜` +
-            '去「资料」页 → 课件思维导图 → 点节点看总结');
-      if (box) setTimeout(() => { box.innerHTML = ''; }, 6000);
-    } else if (p.status === 'failed') {
-      toast('整理失败：' + (p.error || '未知原因'));
-    }
-    return false;
-  } catch(e){ return false; }
-}
-
-function watchKpProgress(){
-  if (KPB.timer) return;
-  const tick = async () => {
-    const still = await pollKpProgress();
-    if (!still) { clearInterval(KPB.timer); KPB.timer = null; }
-  };
-  tick();
-  KPB.timer = setInterval(tick, 1500);
-}
-
 // ---------------- ★ 卡 C-0053：名词解释栏（在「课件思维导图」栏**上面**） ----------------
 // 人拍板（2026-09-27）：「新增一个"名词解释"栏，专门收集知识点整理的 AI 提炼出的
 // 名词解释。这一栏应该在思维导图栏上面，有一个选择课件的部分，选好之后展开就能
@@ -565,35 +76,11 @@ function watchKpProgress(){
 // 弹窗**（K5 那套，一行没改）。`docId` **必须显式传**——这一栏的下拉与思维导图栏
 // 的下拉各自独立，用缺省值会去思维导图栏选的那份课件里找知识点。
 //
-// ⚠ 卡 C-0058：名词解释**已从知识点产物摘出**（人拍板 2026-09-29「取消知识点总结管线与
-//   名词解释功能的偶联」）——它现在是独立功能（`tools/terms_build.py --doc <id>`），
-//   产物是 `logs/knowledge/<doc_id>-名词解释.json`。后端 `/api/terms` 的取值顺序是
-//   **独立产物优先 → 旧产物顶层 `terms` 回落**，两种情况都归一成同一个 `terms` 数组，
-//   所以这一栏的渲染逻辑**一行没改**；新增的 `terms_source` / `terms_pipeline_version`
-//   只用来把"这份名词是哪来的"说清楚。
 // ⚠ 旧产物兼容（硬要求）：C-0051 之前的产物（`C-0049-v2`）**没有 terms**，
 //   后端给 `terms_state` + 一句人话（`message`），这里原样显示成空态——
 //   **不是报错、不是空白**（18 份 v2 产物逐份试过，见验证脚本）。
 // ⚠ 课件清单与思维导图栏**同源**（后端两个接口都走 `_artifact_doc_list`）。
-const TERMS = {docId: 0, open: true, n: 0, data: null,
-  externalOptions: null, externalTimer: 0, externalJob: null};
-const TERMS_FILTER_THRESHOLD_KEY = 'study_agent:textbook-terms-filter-threshold:v1';
-
-function termsFilterSavedThreshold(){
-  try {
-    const raw = localStorage.getItem(TERMS_FILTER_THRESHOLD_KEY);
-    if (raw == null || !String(raw).trim()) return null;
-    const value = Number(raw);
-    return Number.isFinite(value) && value >= 0 && value <= 1 ? value : null;
-  } catch(e){ return null; }
-}
-
-function termsFilterSaveThreshold(value){
-  const number = Number(value);
-  if (!Number.isFinite(number) || number < 0 || number > 1) return;
-  try { localStorage.setItem(TERMS_FILTER_THRESHOLD_KEY, String(number)); }
-  catch(e){ /* 浏览器禁用本地存储时仍可在当前页面筛选 */ }
-}
+const TERMS = {docId: 0, open: true, data: null};
 
 function termsCard(coach=false){
   return `<div class="card" style="margin-top:14px">
@@ -605,14 +92,7 @@ function termsCard(coach=false){
     </div>
     ${coach ? '' : `<div class="row" style="gap:8px;flex-wrap:wrap;margin-bottom:8px">
       <button class="ghost" id="term-add">增加名词</button>
-      <button class="ghost" id="term-import" disabled>导入外部名词资料</button>
-      <input id="term-import-files" type="file" multiple hidden
-        accept=".pdf,.docx,.pptx,.txt,.md,.markdown,.csv,.json,.tex,.yaml,.yml,.png,.jpg,.jpeg,.webp,.bmp,.tif,.tiff,.gif">
-    </div>
-    <div id="term-external-info" class="small muted" style="margin:6px 0"></div>
-    <div id="term-external-status" class="small muted" style="margin:6px 0"></div>
-    <div id="term-kp-filter" class="small muted" style="margin:8px 0 12px"></div>
-    <div id="term-preview" class="small muted" style="margin:8px 0"></div>`}
+    </div>`}
     <div id="term-box"><div class="small muted">加载中…</div></div>
   </div>`;
 }
@@ -755,98 +235,6 @@ async function termDelete(target, context, index, term){
   } catch(e){ toast('删除失败：' + e.message); }
 }
 
-function renderExternalTermsStatus(job){
-  const box = $('#term-external-status');
-  if (!box) return;
-  TERMS.externalJob = job || null;
-  const button = $('#term-import');
-  if (job && job.active){
-    box.innerHTML = `外部名词整理：${esc(job.stage || '处理中')} · ${Number(job.done || 0)}/${Number(job.total || 0)} 段 · ${Number(job.elapsed_s || 0)} 秒 · 当前费用 ¥${Number(job.cost_cny || 0).toFixed(4)}`;
-    if (button){ button.disabled = true; button.textContent = '外部资料整理中…'; }
-    return;
-  }
-  if (button){
-    button.disabled = !(TERMS.externalOptions && TERMS.externalOptions.ready);
-    button.textContent = '导入外部名词资料';
-  }
-  if (job && ['done','partial','failed'].includes(job.status)){
-    const color = job.status === 'failed' ? 'var(--bad)' : 'var(--muted)';
-    box.innerHTML = `<span style="color:${color}">上次外部整理：${esc(job.status === 'done' ? '完成' : job.status === 'partial' ? '部分完成' : '失败')} · 本次提取 ${Number(job.n_imported || 0)} 个名词 · ${Number(job.calls || 0)} 次模型调用 · ¥${Number(job.cost_cny || 0).toFixed(4)}${job.link_warning ? '<br>' + esc(job.link_warning) : ''}${job.error ? '<br>' + esc(job.error) : ''}</span>`;
-  } else box.textContent = '';
-}
-
-async function pollExternalTermsJob(docId, wasActive){
-  const box = $('#term-external-status');
-  const isCurrent = () => Number(TERMS.docId) === Number(docId) && box === $('#term-external-status');
-  if (!box || !isCurrent()) return;
-  if (TERMS.externalTimer) clearTimeout(TERMS.externalTimer);
-  TERMS.externalTimer = 0;
-  try {
-    const response = await fetch('/api/terms/external/status?doc_id=' + encodeURIComponent(docId));
-    const job = await response.json();
-    if (!isCurrent()) return;
-    if (!response.ok || !job.ok) throw new Error(job.error || `HTTP ${response.status}`);
-    renderExternalTermsStatus(job);
-    if (job.active){ TERMS.externalTimer = setTimeout(() => pollExternalTermsJob(docId, true), 1800); return; }
-    if (wasActive && ['done','partial'].includes(job.status))
-      await refreshManagedTermViews({doc_id:docId});
-  } catch(e){
-    if (isCurrent()) box.textContent = '读取外部整理状态失败：' + e.message;
-  }
-}
-
-async function refreshExternalTermsOptions(){
-  const box = $('#term-external-info');
-  const docId = Number(TERMS.docId);
-  if (!box || !docId) return;
-  const isCurrent = () => docId === Number(TERMS.docId) && box === $('#term-external-info');
-  const importButton = $('#term-import');
-  if (importButton) importButton.disabled = true;
-  try {
-    const data = await api('/api/terms/external/options?doc_id=' + encodeURIComponent(docId));
-    if (!isCurrent()) return;
-    TERMS.externalOptions = data;
-    if (importButton) importButton.disabled = !data.ready;
-    box.textContent = data.ready ? '' : (data.reason || '请选择已入库的课件。');
-  } catch(e){
-    if (!isCurrent()) return;
-    TERMS.externalOptions = null;
-    box.textContent = '读取外部资料导入条件失败：' + e.message;
-  }
-  await pollExternalTermsJob(docId, false);
-}
-
-async function importExternalTerms(files){
-  const options = TERMS.externalOptions || {};
-  const docId = Number(TERMS.docId);
-  if (!options.ready || Number(options.doc_id) !== docId)
-    return toast(options.reason || '请选择已入库的课件');
-  const list = Array.from(files || []);
-  if (!list.length) return;
-  const names = list.map(x => x.name).join('、');
-  const ok = await confirmBox('导入外部名词资料？',
-    `将读取 ${list.length} 份资料：${names}\n模型会按「${options.courseware_title || '所选课件'}」的内容筛选名词，实际调用次数和费用取决于资料文本量。`);
-  if (!ok) return;
-  if (Number(TERMS.docId) !== docId || TERMS.externalOptions !== options)
-    return toast('课件选择已变化，请重新选择文件');
-  const status = $('#term-external-status');
-  if (status) status.textContent = '正在上传外部资料…';
-  const button = $('#term-import'); if (button) button.disabled = true;
-  try {
-    const form = new FormData();
-    form.append('doc_id', String(docId));
-    list.forEach(file => form.append('files', file, file.name));
-    const result = await api('/api/terms/external/import', {method:'POST', body:form});
-    if (!result || result.ok === false) throw new Error((result && result.error) || '启动失败');
-    toast('外部名词整理已开始');
-    await pollExternalTermsJob(docId, true);
-  } catch(e){
-    if (Number(TERMS.docId) !== docId || status !== $('#term-external-status')) return;
-    if (status) status.textContent = '外部资料导入失败：' + e.message;
-    if (button) button.disabled = false;
-  }
-}
-
 async function loadTerms(){
   const box = $('#term-box'); if (!box) return;
   box.innerHTML = '<div class="small muted">加载中…</div>';
@@ -857,85 +245,7 @@ async function loadTerms(){
     return;
   }
   TERMS.data = d;
-  TERMS.n = (d.terms || []).length;
   renderTerms();
-  await refreshExternalTermsOptions();
-  try { await refreshTermsPreview(); } catch(e){ /* 预览状态读不到不影响名词列表 */ }
-  try { await refreshTextbookTermsFilter(); } catch(e){ /* 关联筛选状态不影响名词列表 */ }
-}
-
-async function refreshTextbookTermsFilter(){
-  const box = $('#term-kp-filter');
-  if (!box) return;
-  const did = TERMS.docId;
-  if (!did){ box.innerHTML = ''; return; }
-  box.innerHTML = '<span class="small muted">读取教材名词筛选条件…</span>';
-  let d;
-  try { d = await api('/api/terms/textbook-filter/options?doc_id=' + encodeURIComponent(did)); }
-  catch(e){
-    box.innerHTML = `<span class="small muted">筛选条件读取失败：${esc(e.message)}</span>`;
-    return;
-  }
-  if (!d || d.ok === false){
-    const reason = (d && d.error) || '暂不可筛选';
-    box.innerHTML = `<div class="row" style="gap:8px;flex-wrap:wrap;align-items:center">
-      <span class="small muted">${esc(reason)}</span>
-      <button class="ghost" disabled title="${esc(reason)}">按课件知识点筛选教材名词</button>
-    </div>`;
-    return;
-  }
-  TERMS.filterOptions = d;
-  const binding = d.binding || {};
-  const savedThreshold = termsFilterSavedThreshold();
-  const threshold = savedThreshold == null ? Number(d.threshold ?? 0.62) : savedThreshold;
-  const stale = d.summary_stale ? ' · 教材总结已过期' : '';
-  box.innerHTML = `<div class="small muted" style="margin-bottom:7px">
-      关联教材：${esc(binding.book_title || '教材')} · 第${esc(binding.chapter || '?')}章${
-      binding.chapter_name ? '「' + esc(binding.chapter_name) + '」' : ''}；
-      ${Number(d.n_candidates || 0)} 个教材名词 · ${Number(d.n_courseware_kps || 0)} 个课件知识点${stale}
-    </div>
-    <div class="row" style="gap:8px;flex-wrap:wrap;align-items:center">
-      <label class="small muted">关联度阈值
-        <input id="term-kp-filter-threshold" type="number" min="0" max="1" step="0.01"
-          value="${threshold.toFixed(2)}" style="width:82px;margin-left:5px">
-      </label>
-      <button class="ghost" id="term-kp-filter-build" ${Number(d.n_candidates || 0) ? '' : 'disabled'}>
-        按课件知识点筛选教材名词
-      </button>
-      <span class="small muted">只保留最高余弦相似度严格高于阈值的名词；本地评分，不调用 AI。</span>
-    </div>`;
-  const button = $('#term-kp-filter-build');
-  if (button) button.onclick = () => buildTextbookTermsFilter(did);
-  const input = $('#term-kp-filter-threshold');
-  if (input) input.addEventListener('input', () => termsFilterSaveThreshold(input.value));
-}
-
-async function buildTextbookTermsFilter(docId){
-  const input = $('#term-kp-filter-threshold');
-  if (!input || !String(input.value || '').trim())
-    return toast('请填写关联度阈值');
-  const threshold = Number(input.value);
-  if (!Number.isFinite(threshold) || threshold < 0 || threshold > 1){
-    return toast('关联度阈值请输入 0 到 1 之间的数字');
-  }
-  termsFilterSaveThreshold(threshold);
-  const binding = (TERMS.filterOptions || {}).binding || {};
-  const ok = await confirmBox('筛选教材章节名词？',
-    `将比较「${binding.book_title || '关联教材'}」第${binding.chapter || '?'}章的教材名词与当前课件的知识点向量，只保留最高相似度严格大于 ${threshold.toFixed(2)} 的名词。只更新教材来源的词条，保留外部导入和手工维护的词条；会备份旧文件，不调用 AI。`);
-  if (!ok) return;
-  const button = $('#term-kp-filter-build');
-  if (button){ button.disabled = true; button.textContent = '评分并筛选中…'; }
-  try {
-    const r = await api('/api/terms/filter-textbook', {method:'POST',
-      headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({doc_id:docId, threshold})});
-    if (!r || r.ok === false) throw new Error((r && r.error) || '筛选失败');
-    toast(`教材名词筛选完成：候选 ${r.n_candidates} 个，保留 ${r.n_selected} 个，舍弃 ${r.n_dropped} 个。`);
-    await loadTerms();
-  } catch(e){
-    toast('教材名词筛选失败：' + e.message);
-    if (button){ button.disabled = false; button.textContent = '按课件知识点筛选教材名词'; }
-  }
 }
 
 async function mountTerms(){
@@ -944,11 +254,6 @@ async function mountTerms(){
   if (btn) btn.onclick = () => { TERMS.open = !TERMS.open; renderTerms(); };
   const add = $('#term-add');
   if (add) add.onclick = () => termEditorOpen('courseware', {doc_id: TERMS.docId}, -1, null);
-  const imp = $('#term-import'), input = $('#term-import-files');
-  if (imp && input) {
-    imp.onclick = () => input.click();
-    input.onchange = () => { importExternalTerms(input.files); input.value = ''; };
-  }
   let docs = [];
   try { docs = (await api('/api/terms')).documents || []; }
   catch(e){
@@ -957,10 +262,9 @@ async function mountTerms(){
   }
   if (!docs.length){
     box.innerHTML = `<div class="empty">知识库里还没有课件。<br>
-      <span class="small">先去「资料」页入库课件，就可以导入外部名词资料。</span></div>`;
+      <span class="small">先去「资料」页入库课件。</span></div>`;
     if (btn) btn.disabled = true;
     if (add) add.disabled = true;
-    if (imp) imp.disabled = true;
     return;
   }
   // 默认选中：**优先挑一份真有名词的**（人进这一栏就是想看名词解释）；

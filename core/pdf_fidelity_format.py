@@ -128,3 +128,4 @@ def reader_parts(block):
     if start < len(block["raw"]):
         parts.append({"type": "text", "text": block["raw"][start:]})
     return parts
+

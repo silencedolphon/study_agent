@@ -1,7 +1,5 @@
-# Copyright (c) 2026 潜声海豚 <2227663973@qq.com>. All rights reserved.
-# 本源码为著作权人私有作品，适用项目根目录 LICENSE（专有许可）。
-# 允许个人安装与使用；禁止反向工程、修改、再分发、商业使用及声称原创。
-# 本软件不含源码，按「现状」提供；详见 NOTICE.txt。
+# Copyright (c) 2026 潜声海豚
+# SPDX-License-Identifier: MIT
 # File-ID: SA-21-rebuilt   (project study_agent; keep this line)
 """学习看板：零依赖本地 Web UI。
 
@@ -30,6 +28,7 @@ import email.policy
 import os
 import re
 import shutil
+import socket
 import sqlite3
 import sys
 import threading
@@ -40,7 +39,7 @@ import zipfile                    # 卡 C-0080：只读 zip 中央目录（看�
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, quote, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse
 
 
 # ---------------------------------------------------------------- 控制台编码
@@ -91,17 +90,17 @@ from core import textbook_kp as textbook_kp_mod  # noqa: E402
 from core import textbook_batch as textbook_batch_mod  # noqa: E402
 from core import deck_chapter as deck_chapter_mod  # noqa: E402
 from core import question_bank, question_exam_tags  # noqa: E402
-from core import ingest_knowledge as ingest_knowledge_mod  # noqa: E402
+from core import prompt_settings  # noqa: E402
 from core import knowledge_links as knowledge_links_mod  # noqa: E402
 from core import knowledge_links_ai as knowledge_links_ai_mod  # noqa: E402
-from core import kp_batch as kp_batch_mod  # noqa: E402
 from core import pipeline_pool as pool_mod  # noqa: E402
 from core import progress as progress_mod  # noqa: E402
 from core import search as search_mod, study  # noqa: E402
-from core import share as share_mod  # noqa: E402（卡 C-0080：课件分享包）
+from core import share as share_mod, share_collection  # noqa: E402
 from core import figure_cache as figure_cache_mod  # noqa: E402
 from core import subjects as subjects_mod  # noqa: E402（卡 C-0039：多学科）
 from core import school_timetable, study_console, study_coach, timetable  # noqa: E402
+from core import review_practice, review_selftest, review_selftest_harness  # noqa: E402
 from core.console_dashboard import DashboardConsole  # noqa: E402
 
 _lock = threading.RLock()
@@ -113,8 +112,6 @@ _console_dashboard = DashboardConsole(globals())
 # ====================================================================
 
 _INGEST_LOCK = threading.Lock()
-_PREVIEW_JOIN_LOCK = threading.Lock()
-_PREVIEW_JOIN = {}
 MAX_UPLOAD_BYTES = 256 * 1024 * 1024
 INGEST_TIMEOUT_S = 1800
 TEST_HOOKS: dict = {}
@@ -180,8 +177,6 @@ _KP_READABLE_VERSIONS = tuple(sorted({
 _KP_TERMS_IN_OWN_FILE = tuple(sorted({
     str(getattr(kp_build_mod, "PIPELINE_VERSION_V4", "") or ""),
 } - {""}))
-_KP_OPT_CACHE: dict = {"sig": None, "t": 0.0, "data": None}
-_KP_OPT_TTL = 20.0   # 秒：列课件要读 40 份 outline + 真库块，别每次点击都重算
 TEXTBOOK_SUBDIR = "教材"
 TEXTBOOK_LOCKED_HINT = (
     "这份是教材专线产物（按章切块，chunk_scheme=textbook-v1），"
@@ -678,7 +673,6 @@ def api_preview_chapters(conn, doc_id):
         except Exception:  # noqa: BLE001
             title = ""
     return {"ok": True, "doc_id": doc_id, "title": title,
-            "auto_textbook_kp": bool(config.value_int("PREVIEW_AUTO_TEXTBOOK_KP", 1)),
             "enabled": _preview_enabled_state(), "chapters": chapters}
 
 
@@ -720,37 +714,15 @@ def api_preview_estimate(doc_id, chapter):
         "exists": bool(est.get("exists") or (est.get("prev") or {}).get("exists")),
         "est_rule": str(est.get("est_rule") or ""),
     }
-    result["auto_textbook_kp"] = bool(config.value_int("PREVIEW_AUTO_TEXTBOOK_KP", 1))
-    if result["auto_textbook_kp"]:
-        try:
-            result["textbook_kp"] = textbook_kp_mod.estimate(doc_id, chapter, force=False)
-        except (ValueError, OSError, sqlite3.Error) as e:
-            return {"ok": False, "error": "教材总结估算失败：" + str(e)}
     return result
 
 
 def _book_batch_estimate(mode, doc_id, chapter):
-    if mode == "preview":
-        return api_preview_estimate(doc_id, chapter)
-    return textbook_kp_mod.estimate(doc_id, chapter, force=False)
+    return api_preview_estimate(doc_id, chapter)
 
 
-def _book_batch_launch(mode, doc_id, chapter, est):
-    if mode == "preview":
-        book = est.get("textbook_kp") or {}
-        return api_preview_start({"doc_id": doc_id, "chapter": chapter,
-            "auto_textbook_kp": est.get("auto_textbook_kp", False),
-            "book_signature": book.get("signature", ""), "book_max_calls": book.get("calls", 0),
-            "book_max_output_tokens": book.get("estimated_output_cap", 0),
-            "book_terms_enabled": bool(book.get("terms_enabled"))})
-    return textbook_kp_mod.start(doc_id, chapter, est["signature"], force=False,
-        max_calls=int(est.get("calls") or 0),
-        max_output_tokens=int(est.get("estimated_output_cap") or 0),
-        terms_enabled=bool(est.get("terms_enabled")))
-
-
-def _book_batch_busy():
-    return _preview_mod().is_running() or textbook_kp_mod.progress().get("active")
+def _book_batch_launch(mode, doc_id, chapter, estimate):
+    return api_preview_start({"doc_id": doc_id, "chapter": chapter})
 
 
 def api_preview_start(payload):
@@ -768,55 +740,15 @@ def api_preview_start(payload):
         return {"ok": False, "started": False,
                 "error": "预习后端还没就绪（缺 start_background）",
                 "hint": "后端智能体完成后即可在这里生成；联调由 Lead 统一做。"}
-    auto_book = bool(config.value_int("PREVIEW_AUTO_TEXTBOOK_KP", 1))
-    book_estimate = None
-    if "auto_textbook_kp" in payload and bool(payload["auto_textbook_kp"]) != auto_book:
-        return {"ok": False, "started": False, "error": "预习设置已变化，请重新估算"}
-    with _PREVIEW_JOIN_LOCK:
-        if auto_book:
-            if not payload.get("book_signature"):
-                return {"ok": False, "started": False, "error": "请先确认教材知识点的预计调用量"}
-            if textbook_kp_mod.progress().get("active"):
-                return {"ok": False, "started": False, "error": "已有教材知识点任务在进行"}
-            try:
-                book_estimate = textbook_kp_mod.estimate(doc_id, chapter, force=False)
-                if (str(payload["book_signature"]) != str(book_estimate["signature"])
-                        or int(payload.get("book_max_calls", -1)) < int(book_estimate["calls"])
-                        or ("book_terms_enabled" in payload
-                            and bool(payload["book_terms_enabled"])
-                            != bool(book_estimate.get("terms_enabled")))):
-                    return {"ok": False, "started": False, "error": "教材内容或预计调用量已变化，请重新估算"}
-            except (ValueError, OSError, sqlite3.Error) as exc:
-                return {"ok": False, "started": False, "error": str(exc)}
-        try:
-            try:
-                r = fn(doc_id, chapter, force=True) if force else fn(doc_id, chapter)
-            except TypeError:
-                r = fn(doc_id, chapter)
-        except Exception as e:  # noqa: BLE001
-            return {"ok": False, "started": False, "error": "启动失败：%s" % e}
-        if isinstance(r, dict) and r.get("started"):
-            # 新任务真正启动后才替换原联动状态；重复点击失败不能抹掉在跑的教材任务。
-            _PREVIEW_JOIN.clear()
-            if auto_book:
-                try:
-                    book = textbook_kp_mod.start(doc_id, chapter, str(payload["book_signature"]),
-                        force=False, max_calls=int(payload["book_max_calls"]),
-                        max_output_tokens=int(payload.get("book_max_output_tokens") or 0),
-                        terms_enabled=(bool(payload["book_terms_enabled"])
-                                       if "book_terms_enabled" in payload else None))
-                except Exception as exc:
-                    book = {"ok": False, "error": str(exc)}
-                snap = textbook_kp_mod.progress() if book.get("started") else {}
-                _PREVIEW_JOIN.update(doc_id=doc_id, chapter=chapter,
-                    book_started=bool(book.get("started")), started_at=snap.get("started_at"),
-                    error="" if book.get("started") else str(book.get("error") or "教材总结启动失败"))
+    try:
+        r = fn(doc_id, chapter, force=force)
+    except Exception as exc:
+        return {"ok": False, "started": False, "error": "启动失败：%s" % exc}
     if not isinstance(r, dict):
         return {"ok": False, "started": False, "error": "启动失败：后端返回异常"}
     return {"ok": True, "started": bool(r.get("started")),
             "error": str(r.get("error") or ""),
-            "hint": str(r.get("hint") or ""),
-            "companion_error": _PREVIEW_JOIN.get("error", "") if r.get("started") else ""}
+            "hint": str(r.get("hint") or "")}
 
 
 def api_preview_progress():
@@ -831,46 +763,8 @@ def api_preview_progress():
         return {"kind": "preview", "active": False, "status": "", "error": str(e)}
     if not isinstance(p, dict):
         return {"kind": "preview", "active": False, "status": ""}
-    with _PREVIEW_JOIN_LOCK:
-        joined = dict(_PREVIEW_JOIN)
-        if not joined or int(p.get("doc_id") or 0) != joined.get("doc_id"):
-            return p
-        if joined.get("final"):
-            return dict(joined["final"])
-        chapter_match = re.search(r"\d+", str(p.get("chapter") or ""))
-        if chapter_match and int(chapter_match.group()) != int(joined["chapter"]):
-            return p
-        book = textbook_kp_mod.progress() if joined.get("book_started") else {}
-        same = (book.get("started_at") == joined.get("started_at")
-                and int(book.get("doc_id") or 0) == joined["doc_id"]
-                and int(book.get("chapter") or 0) == joined["chapter"])
-        book_active = bool(same and book.get("active"))
-        active = bool(p.get("active") or book_active)
-        err = joined.get("error") or ((str(book.get("error") or "") or
-              "教材总结尚未完成，请在教材知识点页继续整理") if same and
-              book.get("status") not in ("running", "done") else "")
-        if joined.get("book_started") and not same:
-            err = "教材总结进度已被其他任务更新，请在教材知识点页查看"
-        preview_err = ((str(p.get("error") or "") or "预习未完成")
-                       if p.get("status") not in ("running", "done", "skipped") else "")
-        err = preview_err or err
-        preview_status = str(p.get("status") or "")
-        book_status = (str(book.get("status") or "") if same else
-                       ("failed" if err else "pending"))
-        result = dict(p, active=active, linked=True,
-            preview_status=preview_status, book_status=book_status,
-            book_error=joined.get("error") or (str(book.get("error") or "") if same else ""),
-            status="running" if active else ("failed" if err else "done"),
-            label="预习与教材知识点整理",
-            percent=int(((100.0 if p.get("status") == "skipped" else float(p.get("percent") or 0))
-                         + float(book.get("percent") or 0)) / 2),
-            note=("预习：" + str(p.get("stage") or p.get("status") or "") +
-                  "；教材总结：" + (str(book.get("status") or "") if same else (err or "准备中"))),
-            error=err)
-        if not active:
-            # 保留最终结果，刷新/切页回来时仍能看到哪条管线失败。
-            _PREVIEW_JOIN["final"] = dict(result)
-        return result
+
+    return p
 
 
 def api_preview_doc(doc_id, chapter):
@@ -2517,144 +2411,6 @@ def api_terms(conn, doc_id):
     return out
 
 
-def _kp_options_sig():
-    """缓存签名：DB 文件 + outline/knowledge 目录的文件时间戳（任一变化就重算）。
-
-    2026-10-24 修复：原来只盯 outline + knowledge 两个目录，**新入库的课件**
-    既不会写 outline（结构分析关闭/已改 v3 管线）也没有 knowledge 产物，
-    签名因此不变 → 缓存 20 秒内继续返回旧清单。现在把 DB 文件本身也纳入签名，
-    新文档入库（DB 大小/mtime 变化）会立即失效缓存。
-    """
-    parts = []
-    try:
-        st = Path(config.DB_PATH).stat()
-        parts.append(("db", st.st_size, st.st_mtime_ns))
-    except OSError:
-        pass
-    for d in (Path(config.LOG_DIR) / 'outline', _knowledge_dir()):
-        try:
-            for p in sorted(d.glob('*.json')):
-                st = p.stat()
-                parts.append((p.name, st.st_mtime_ns, st.st_size))
-        except OSError:
-            continue
-    return tuple(parts)
-
-
-def api_kp_build_options(conn):
-    global _KP_OPT_CACHE          # C-0104：函数内要写这个模块级缓存，缺声明会
-    sig = _kp_options_sig()       # UnboundLocalError → /api/kp-build/options 500
-    now = time.time()
-    if _KP_OPT_CACHE["sig"] == sig and _KP_OPT_CACHE["data"] is not None:
-        if now - _KP_OPT_CACHE["t"] < _KP_OPT_TTL:
-            data = dict(_KP_OPT_CACHE["data"])
-            data["cached"] = True
-            data["running"] = kp_build_mod.is_running()
-            return data
-
-    docs = {int(r["id"]): dict(r) for r in conn.execute(
-        "SELECT id, title, kind, role, corpus, status, n_chunks, "
-        "       COALESCE(updated_at, 0) AS updated_at FROM documents").fetchall()}
-    outline_ids = set()
-    for p in sorted(_outline_dir().glob("*.json")):
-        if p.stem.isdigit():
-            outline_ids.add(int(p.stem))
-
-    # 2026-10-24 修复：v3 知识点管线**不再依赖 logs/outline/<doc>.json**
-    # （它直接读库里的文本页）。旧实现只遍历 outline 文件，导致"新入库的课件
-    # 不写 outline → 在可整理清单里完全看不到"——用户实测问的就是这个。
-    # 现在以 DB 里的课件为准，outline 只作为历史兜底来源：
-    #   · 有 role 的按 role='courseware'；老数据没有 role 时，按 pptx/pdf 且非教材收；
-    #   · 教材（role='textbook'）不算可整理课件；
-    #   · 估算不通过的课件不再静默丢掉，进 excluded 并带原因，页面可提示。
-    candidates = set(outline_ids)
-    for did, d in docs.items():
-        role = str(d.get("role") or "").strip().lower()
-        kind = str(d.get("kind") or "").strip().lower()
-        if role == "courseware" or (not role and kind in ("pptx", "ppt", "pdf")):
-            candidates.add(did)
-
-    items: list = []
-    excluded: list = []
-    for did in sorted(candidates):
-        try:
-            # v3 estimate 不需要 outline_path；传了也会被忽略。
-            est = kp_build_mod.estimate(did)
-        except Exception as e:
-            excluded.append({
-                "doc_id": did,
-                "title": (docs.get(did) or {}).get("title") or f"文档 {did}",
-                "error": f"{type(e).__name__}: {e}",
-                "status": (docs.get(did) or {}).get("status") or "",
-            })
-            continue
-        if not est.get("ok"):
-            excluded.append({
-                "doc_id": did,
-                "title": (docs.get(did) or {}).get("title") or f"文档 {did}",
-                "error": str(est.get("error") or "这份资料没有可总结的文本页"),
-                "status": (docs.get(did) or {}).get("status") or "",
-            })
-            continue
-        prev = kp_build_mod.prev_info(did)
-        d = docs.get(did) or {}
-        ok_done, done_note = kp_batch_mod.done_state(
-            {"n_pages": est["n_pages"], "n_leaf_pages": est["n_leaf_pages"]},
-            prev)
-        items.append({
-            "doc_id": did,
-            "title": d.get("title") or est.get("title") or f"文档 {did}",
-            "in_library": did in docs,
-            "corpus": d.get("corpus") or "",
-            "kind": d.get("kind") or "",
-            "status": d.get("status") or "",
-            "n_pages": est["n_pages"],
-            "n_leaf_pages": est["n_leaf_pages"],
-            "excluded_parent_pages": est["excluded_parent_pages"],
-            "kp_min": est["kp_min"],
-            "kp_max": est["kp_max"],
-            "est_calls": est["est_calls"],
-            "est_cost_cny": est["est_cost_cny"],
-            "material_chars_total": est["material_chars_total"],
-            "has_summary": bool(prev["exists"] and prev["n_kps"]),
-            "n_kps": prev["n_kps"],
-            "summary_source": Path(prev["path"]).name if prev["exists"] else "",
-            "summary_version": prev["pipeline_version"],
-            "artifact_state": str(_lkp_index(did).get("state") or _ARTIFACT_NONE),
-            "summary_card": prev["source_card"],
-            "summary_cost_cny": prev["cost_cny"],
-            "resumable": prev["resumable"],
-            "done_pages": prev["n_done_pages"],
-            "pages_total": prev["pages_total"],
-            "already_done": bool(ok_done),
-            "done_note": done_note,
-            "out_path": est["out_path"],
-            "out_name": Path(est["out_path"]).name,
-        })
-    items.sort(key=lambda x: x["doc_id"])
-    excluded.sort(key=lambda x: x["doc_id"])
-    data = {
-        "documents": items,
-        "n": len(items),
-        "excluded": excluded,
-        "n_excluded": len(excluded),
-        "running": kp_build_mod.is_running(),
-        "progress": kp_build_mod.progress_snapshot(),
-        "stages": list(kp_build_mod.KP_STAGES),
-        "max_merge_pages": kp_build_mod.MAX_MERGE,
-        "prompt_path": str(kp_build_mod.prompt_file()),
-        "est_rule": "预估是**上界**：按每页一条（完全不合并）算调用数；合并掉的页不会单独产生一次调用，所以真实花费只会更少。",
-        "write_note": "整理只写 logs/knowledge/ 下的产物文件，不写数据库任何表。",
-    }
-    _KP_OPT_CACHE = {"sig": sig, "t": now, "data": data}
-    return data
-
-
-def api_kp_build_progress():
-    """整理进度快照（字段与 `/api/ingest/progress` 同构，前端复用同一个进度条）。"""
-    return kp_build_mod.progress_snapshot()
-
-
 # ---------------- 特性2：教材补充 / 教材页图（task-27）后端胶水 ----------------
 # 真正的零模型匹配与产物读写在 `core/teach.py`（另一智能体并行新增）：
 #   build_supplement / supplement_status / supplement_for_kp / page_png。
@@ -3121,173 +2877,10 @@ def api_review_flow(conn, doc_id):
     return r
 
 
-def api_review_selftest(doc_id):
-    """开始一次自测：随机抽一半 KP + 挖空 segments（不写盘；session 在进程内存）。"""
-    try:
-        doc_id = int(doc_id or 0)
-    except (TypeError, ValueError):
-        return {"ok": False, "error": "doc_id 必须是整数"}
-    if doc_id <= 0:
-        return {"ok": False, "error": "缺少 doc_id"}
-    try:
-        r = _review_mod().start_selftest(doc_id)
-    except Exception as e:  # noqa: BLE001
-        return _review_err("自测生成失败", e)
-    if not isinstance(r, dict):
-        return {"ok": False, "error": "自测返回异常"}
-    return r
 
 
-def api_review_selftest_submit(payload):
-    """提交自测答案：判分 + 熟悉度 + 持久化（锁外调用，会原子写文件）。"""
-    try:
-        doc_id = int(payload.get("doc_id") or 0)
-    except (TypeError, ValueError):
-        return {"ok": False, "error": "doc_id 必须是整数"}
-    session_id = str(payload.get("session_id") or "").strip()
-    # task-36 / review v3：前端提交 {results:{kp_id:bool}}（true=已掌握）；
-    # 兼容旧测试/旧前端仍传 answers 的调用。
-    results = payload.get("results", payload.get("answers"))
-    if doc_id <= 0 or not session_id:
-        return {"ok": False, "error": "缺少 doc_id 或 session_id"}
-    if not isinstance(results, (dict, list)):
-        return {"ok": False, "error": "results 必须是对象或数组"}
-    try:
-        r = _review_mod().submit_selftest(doc_id, session_id, results)
-    except Exception as e:  # noqa: BLE001
-        return _review_err("自测提交失败", e)
-    if not isinstance(r, dict):
-        return {"ok": False, "error": "自测提交返回异常"}
-    return r
 
 
-def api_review_selftest_status(doc_id):
-    """上次自测摘要（持久化文件；纯读）。"""
-    try:
-        doc_id = int(doc_id or 0)
-    except (TypeError, ValueError):
-        return {"ok": False, "error": "doc_id 必须是整数"}
-    if doc_id <= 0:
-        return {"ok": False, "error": "缺少 doc_id"}
-    try:
-        r = _review_mod().selftest_status(doc_id)
-    except Exception as e:  # noqa: BLE001
-        return _review_err("读不到自测状态", e)
-    if not isinstance(r, dict):
-        return {"ok": False, "error": "自测状态返回异常"}
-    r.setdefault("ok", True)
-    return r
-
-
-# ---------------- 名词整理（task-36）：预习重点名词 → 课件名词解释（零 AI） ----------------
-# core/terms_preview.py 并行交付（零 AI）；只做惰性 import + 统一 JSON 降级。
-# 路由（任务书口径 + 后端建议别名都挂，前端默认用前者）：
-#   GET  /api/terms/preview/options?doc_id=  → terms_preview_status(doc_id)
-#   GET  /api/terms/preview/status?doc_id=   （别名）
-#   POST /api/terms/build-preview {doc_id,force?} → build_terms_from_preview(...)
-#   POST /api/terms/preview/build {doc_id,force?} （别名）
-
-
-def _terms_preview_mod():
-    from core import terms_preview as _tp
-    return _tp
-
-
-def api_terms_preview_options(conn, doc_id):
-    """预习名词整理入口状态：候选数 / 当前产物来源 / 是否可重做（0 AI、0 写）。"""
-    try:
-        doc_id = int(doc_id or 0)
-    except (TypeError, ValueError):
-        return {"ok": False, "error": "doc_id 必须是整数"}
-    if doc_id <= 0:
-        return {"ok": False, "error": "缺少 doc_id"}
-    try:
-        r = _terms_preview_mod().terms_preview_status(doc_id, conn=conn)
-    except Exception as e:  # noqa: BLE001
-        return {"ok": False, "error": "读不到预习名词状态：%s: %s" % (type(e).__name__, e)}
-    if not isinstance(r, dict):
-        return {"ok": False, "error": "预习名词状态返回异常"}
-    r.setdefault("ok", True)
-    return r
-
-
-def api_terms_build_preview(payload):
-    """按预习重点名词重新整理课件名词解释（0 AI、0 模型费用；覆盖前自动 .bak）。"""
-    try:
-        doc_id = int(payload.get("doc_id") or 0)
-    except (TypeError, ValueError):
-        return {"ok": False, "error": "doc_id 必须是整数"}
-    if doc_id <= 0:
-        return {"ok": False, "error": "缺少 doc_id"}
-    force = bool(payload.get("force", True))
-    try:
-        r = _terms_preview_mod().build_terms_from_preview(
-            doc_id, force=force, log=lambda *a, **k: None)
-    except Exception as e:  # noqa: BLE001
-        return {"ok": False, "error": "名词整理失败：%s: %s" % (type(e).__name__, e)}
-    if not isinstance(r, dict):
-        return {"ok": False, "error": "名词整理返回异常"}
-    r.setdefault("ok", True)
-    return r
-
-
-# ---------------- 教材章节名词关联筛选（知识点页签显式启动；0 AI） ----------------
-def _textbook_terms_filter_mod():
-    from core import textbook_terms_filter as _filter
-    return _filter
-
-
-def api_textbook_terms_filter_options(conn, doc_id):
-    try:
-        return _textbook_terms_filter_mod().options(conn, doc_id)
-    except Exception as e:  # noqa: BLE001
-        return {"ok": False, "error": str(e)}
-
-
-def api_textbook_terms_filter(payload):
-    try:
-        doc_id = int(payload.get("doc_id") or 0)
-    except (TypeError, ValueError):
-        return {"ok": False, "error": "doc_id 必须是整数"}
-    try:
-        # The UI action is intentionally explicit; use a fresh app connection
-        # for vector sync and artifact reads without holding the dashboard lock.
-        conn = _conn(readonly=True)
-        try:
-            result = _textbook_terms_filter_mod().filter_terms(
-                conn, doc_id, payload.get("threshold", 0.62),
-                log=lambda *a, **k: None)
-        finally:
-            conn.close()
-        return result
-    except Exception as e:  # noqa: BLE001
-        return {"ok": False, "error": "教材名词关联筛选失败：%s: %s" % (type(e).__name__, e)}
-
-
-def _external_terms_mod():
-    from core import external_terms as _external
-    return _external
-
-
-def api_external_terms_options(conn, doc_id):
-    try:
-        return _external_terms_mod().options(conn, doc_id)
-    except Exception as e:  # noqa: BLE001
-        return {"ok": True, "ready": False, "reason": str(e)}
-
-
-def api_external_terms_status(doc_id):
-    try:
-        return _external_terms_mod().status(doc_id)
-    except Exception as e:  # noqa: BLE001
-        return {"ok": False, "error": str(e)}
-
-
-def api_external_terms_start(doc_id, paths, run_dir):
-    try:
-        return _external_terms_mod().start(doc_id, paths, run_dir)
-    except Exception as e:  # noqa: BLE001
-        return {"ok": False, "error": str(e)}
 
 
 def api_terms_manage(conn, payload):
@@ -3296,179 +2889,6 @@ def api_terms_manage(conn, payload):
         return _manage.manage(conn, payload)
     except Exception as e:  # noqa: BLE001
         return {"ok": False, "error": str(e)}
-def api_kp_build_start(payload):
-    """启动整理（后台线程）。返回产物路径与备份路径，前端据此提示"去哪儿看结果"。"""
-    try:
-        did = int(payload.get('doc_id') or 0)
-    except (TypeError, ValueError):
-        return {'error': 'doc_id 必须是整数'}
-
-    if did <= 0:
-        return {'error': '缺少 doc_id'}
-
-    if _INGEST_LOCK.locked() or pool_mod.is_running():
-        return {'error': '入库正在进行，请等它结束后再单独整理'}
-    if kp_build_mod.is_running():
-        return {'error': '已有一个整理任务在跑；同一时间只允许一个，请等它结束'}
-
-    if kp_batch_mod.is_running():
-        return {'error': '有一个批量整理任务在跑；等它结束（或取消）后再做单份整理'}
-
-    est = kp_build_mod.estimate(did)
-    if not est.get('ok'):
-        return {'error': est.get('error') or '该文档不可整理'}
-
-    force = bool(payload.get('force'))
-
-    try:
-        max_cost = float(payload.get('max_cost') or 0.8)
-    except (TypeError, ValueError):
-        max_cost = 0.8
-
-    out = Path(est['out_path'])
-    prev = kp_build_mod.prev_info(did)
-
-    backup = ''
-    if prev['exists'] and (force or prev['resumable']):
-        bak = out.with_name(out.name + '.bak-' + time.strftime('%Y%m%d-%H%M%S'))
-        try:
-            shutil.copy2(out, bak)
-            backup = str(bak)
-        except OSError as e:
-            return {'error': '备份旧产物失败，为不覆盖它已中止：' + f'{e}'}
-
-    # C-0115：真值 pyc 的调用窗口是 `LOAD_FAST did, max_cost, force, str(out)` +
-    # `KW_NAMES ('max_cost','force','out_path')` ⇒ **只有 did 是位置参**。
-    # 而 `kp_build.start_background(doc_id: int, **kw)` 也只收 1 个位置参，
-    # 旧写法（三个位置参）必然 `TypeError: start_background() takes 1 positional
-    # argument but 3 were given` → 看板「开始整理」按钮 500。
-    rep = kp_build_mod.start_background(
-        did, max_cost=max_cost, force=force, out_path=str(out))
-    if not rep.get('started'):
-        return {'error': rep.get('error') or '启动失败'}
-
-    return {
-        'started': True,
-        'doc_id': did,
-        'title': est.get('title') or '',
-        'out_path': str(out),
-        'out_name': out.name,
-        'backup': backup,
-        'max_cost': max_cost,
-        'kp_min': est['kp_min'],
-        'kp_max': est['kp_max'],
-        'est_cost_cny': est['est_cost_cny'],
-        'resume_pages': prev['n_done_pages'] if prev['resumable'] else 0,
-        'progress': kp_build_mod.progress_snapshot(),
-        'hint': '完成后去「资料」页 → 课件思维导图 → 点节点看总结；产物在 %s' % out.name,
-    }
-
-
-def api_kp_build_batch_options(conn):
-    """批量整理的清单：每份的预估 + 「已完成可跳过」判定 + **合计预估**。
-
-    复用单份那份清单（`api_kp_build_options`，含 20 秒缓存），只在这里补
-    "合计"与"并发参数"——清单口径不许有第二份实现。
-    """
-    data = api_kp_build_options(conn)
-    docs = [x for x in (data.get("documents") or []) if x.get("n_leaf_pages")]
-    n_done = sum(x.get("n_done", 0) for x in docs)
-    est_all = sum(x.get("est_cost_all_cny", 0) for x in docs)
-    est_todo = sum(x.get("est_cost_todo_cny", 0) for x in docs)
-    kp_min_todo = sum(x.get("kp_min_todo", 0) for x in docs)
-    kp_max_todo = sum(x.get("kp_max_todo", 0) for x in docs)
-    return {
-        "documents": docs,
-        "n": len(docs),
-        "n_done": n_done,
-        "est_cost_all_cny": round(est_all, 6),
-        "est_cost_todo_cny": round(est_todo, 6),
-        "kp_min_todo": kp_min_todo,
-        "kp_max_todo": kp_max_todo,
-        "confirm_threshold_cny": kp_batch_mod.KP_BATCH_CONFIRM_CNY,
-        "max_workers_max": kp_batch_mod.KP_BATCH_MAX_WORKERS,
-        "max_workers_default": kp_batch_mod.KP_BATCH_DEFAULT_WORKERS,
-        "batch_running": kp_batch_mod.is_running(),
-        "single_running": kp_build_mod.is_running(),
-        "progress": kp_batch_mod.snapshot(),
-        "stages": list(kp_batch_mod.BATCH_STAGES),
-        "est_rule": data.get("est_rule") or "",
-        "write_note": data.get("write_note") or "",
-    }
-
-
-def api_kp_build_batch_progress():
-    """批量整理的聚合进度：总体 N/M + 每份状态（等待/进行中/完成/失败 + 阶段）。
-
-    **进度分离**：这份快照完全来自 `kp_batch` 自己的 per-task 状态表，
-    与 `core/progress.py` 那个入库用的全局单例没有半点关系——
-    多份并发时互相覆盖的问题就是这么消掉的（卡里点名要和 C-0037 口径一致）。
-    """
-    return kp_batch_mod.snapshot()
-
-
-def api_kp_build_batch_start(payload):
-    raw = payload.get("doc_ids") or []
-    doc_ids = []
-    for x in raw:
-        try:
-            n = int(x)
-        except (TypeError, ValueError):
-            continue
-        if n > 0 and n not in doc_ids:
-            doc_ids.append(n)
-
-    if not doc_ids:
-        return {"error": "请至少勾选一份课件"}
-    if len(doc_ids) > 200:
-        return {"error": "一次最多 200 份"}
-    if _INGEST_LOCK.locked() or pool_mod.is_running():
-        return {"error": "入库正在进行，请等它结束后再单独整理"}
-    if kp_build_mod.is_running():
-        return {"error": "已有一个单份整理任务在跑；等它结束再做批量"}
-    if kp_batch_mod.is_running():
-        return {"error": "已有一个批量整理任务在跑（同一时间只允许一个）"}
-
-    try:
-        max_workers = int(payload.get("max_workers") or kp_batch_mod.KP_BATCH_DEFAULT_WORKERS)
-    except (TypeError, ValueError):
-        max_workers = kp_batch_mod.KP_BATCH_DEFAULT_WORKERS
-
-    try:
-        per_doc = float(payload.get("max_cost") or 0.8)
-    except (TypeError, ValueError):
-        per_doc = 0.8
-
-    try:
-        total_cap = float(payload.get("total_max_cost") or 0.0)
-    except (TypeError, ValueError):
-        total_cap = 0.0
-
-    rep = kp_batch_mod.start(
-        doc_ids,
-        max_workers=max_workers,
-        skip_done=bool(payload.get("skip_done", True)),
-        force=bool(payload.get("force")),
-        per_doc_max_cost=per_doc,
-        total_max_cost=total_cap,
-        confirm=bool(payload.get("confirm")),
-    )
-
-    if not rep.get("started"):
-        out = {"error": rep.get("error") or "启动失败"}
-        if rep.get("need_confirm"):
-            out["need_confirm"] = True
-            out["est_cost_cny"] = (rep.get("plan") or {}).get("est_cost_cny")
-            out["confirm_threshold_cny"] = kp_batch_mod.KP_BATCH_CONFIRM_CNY
-        return out
-
-    rep["hint"] = "完成后去「资料」页 → 课件思维导图 → 点节点看总结；产物在 logs/knowledge/<doc_id>-末级知识点总结.json"
-    return rep
-
-
-def api_kp_build_batch_cancel(payload):
-    """取消批任务：未开始的份作废；正在跑的份跑完当前这一条再收尾。"""
-    return kp_batch_mod.cancel()
 
 
 def api_kp_clear(payload):
@@ -3512,7 +2932,7 @@ def api_kp_clear(payload):
             "n_deleted": 0,
         }
 
-    if kp_build_mod.is_running() or kp_batch_mod.is_running():
+    if kp_build_mod.is_running():
         return {
             "error": "有整理任务正在跑：产物正在被写，等它结束再清除（否则可能把刚写出来的内容删掉）",
             "n_deleted": 0,
@@ -4147,7 +3567,7 @@ def api_ingest_batch_plan(payload, conn):
         workers=payload.get("workers"),
         conn=conn,
     )
-    plan["auto_kp"] = bool(config.value_int("INGEST_AUTO_KP", 1))
+    plan["auto_kp"] = False
     return plan
 
 
@@ -4158,11 +3578,9 @@ def api_ingest_batch_start(payload):
     paths = payload.get("paths") or []
     if not paths:
         return {"error": "没有选择文件"}
-    auto_kp = bool(config.value_int("INGEST_AUTO_KP", 1))
+    auto_kp = False
     if "auto_kp" in payload and bool(payload["auto_kp"]) != auto_kp:
         return {"error": "入库设置已变化，请重新查看并确认"}
-    if auto_kp and (kp_build_mod.is_running() or kp_batch_mod.is_running()):
-        return {"error": "已有课件知识点整理任务，请等它结束再开始联动入库"}
     nf = payload.get("no_figures")
     return pool_mod.submit_batch(
         paths,
@@ -4213,9 +3631,6 @@ def api_ingest_batch_cancel(payload):
 
 
 def api_ingest_progress():
-    """联动整理期间使用知识点管线的阶段和百分比，避免显示成入库已完成。"""
-    if _INGEST_LOCK.locked() and kp_build_mod.is_running():
-        return kp_build_mod.progress_snapshot()
     return progress_mod.snapshot()
 
 
@@ -4235,9 +3650,7 @@ def api_ingest(paths, force, no_ocr, no_figures, db_path=None, auto_kp=None):
     Web 层在锁内串行执行，避免并发写库。
     db_path 只供测试注入，正常调用留空即用配置里的库。
     """
-    auto_kp = bool(config.value_int("INGEST_AUTO_KP", 1)) if auto_kp is None else bool(auto_kp)
-    if auto_kp and (kp_build_mod.is_running() or kp_batch_mod.is_running()):
-        return {"error": "已有课件知识点整理任务，请等它结束再开始联动入库"}
+    auto_kp = False
     conn = db.connect(db_path)
     db.init_db(conn)
     try:
@@ -4256,27 +3669,8 @@ def api_ingest(paths, force, no_ocr, no_figures, db_path=None, auto_kp=None):
             with_figures=not no_figures,
         )
         knowledge_results = []
-        if auto_kp:
-            for detail in rep.details:
-                if detail.get("status") not in ("added", "updated", "skipped", "partial"):
-                    continue
-                try:
-                    result = ingest_knowledge_mod.run(conn, detail, db_path=db_path, progress_on=True)
-                except Exception as exc:
-                    result = {"status": "failed", "reason": str(exc)}
-                knowledge_results.append({"doc_id": detail.get("doc_id"), **result})
         notice = stale_notice()
         summary = rep.summary()
-        if knowledge_results:
-            done_kp = sum(x["status"] == "done" for x in knowledge_results)
-            reused_kp = sum(bool(x.get("reused")) for x in knowledge_results)
-            failed_kp = [x for x in knowledge_results if x["status"] == "failed"]
-            summary += "；课件知识点：新整理 %d 份，复用已有结果 %d 份" % (done_kp, reused_kp)
-            if failed_kp:
-                summary += "，%d 份失败：%s" % (len(failed_kp), failed_kp[0].get("reason") or "")
-            warning_kp = sum(bool(x.get("warning")) for x in knowledge_results)
-            if warning_kp:
-                summary += "；%d 份资料有提取或识图提示，请对照原课件" % warning_kp
         if notice:
             summary = f"{notice}\n{summary}"
         return {
@@ -5857,14 +5251,17 @@ def api_firstrun(conn):
         数据根会变），前端只负责显示，不自己拼盘符、不写死用户名。
     """
     n = int(conn.execute("SELECT COUNT(*) AS n FROM documents").fetchone()["n"])
+    credential = config.credential_ready()
+    if not credential["ok"] and not study_console.runtime_ready():
+        credential = {"ok": True, "tail": ""}
     return {
         "docs": n,
         "empty": n == 0,
-        "credential": config.credential_ready(),
+        "credential": credential,
         "raw_dir": str(config.RAW_DIR),
         "db_path": str(config.DB_PATH),
         "settings_file": str(config.SETTINGS_FILE),
-        "env_example": str(config.ROOT / ".env.example"),
+        "env_example": str(config.BUNDLE_ROOT / ".env.example"),
     }
 
 
@@ -5927,6 +5324,7 @@ def api_settings():
     data = config.settings_payload()
     data['credential'] = config.credential_ready()
     data['prompts'] = _prompt_slots()
+    data['prompt_groups'] = prompt_settings.groups()
     data['builtin_prompts'] = []
     for bid, label, source in _BUILTIN_PROMPTS:
         _l, text = _builtin_prompt_text(bid)
@@ -5940,25 +5338,35 @@ def api_settings():
     return data
 
 
-def api_settings_save(payload):
+def api_settings_save(payload, *, allow_console=True):
     """保存设置：部分更新，密钥留空＝不改（绝不把已有密钥覆盖成空）。"""
     values = payload.get('values')
     patch = values if isinstance(values, dict) else {k: v for k, v in payload.items() if k != 'values'}
+    if not allow_console and any(k.startswith("CONSOLE_") for k in patch):
+        return {"error": "请从本机看板修改操作台设置。", "_code": 403}
     rep = config.save_settings(patch)
     api_settings()['settings'] = rep
     return rep
 
 
-def api_settings_reset(payload):
+def api_settings_reset(payload, *, allow_console=True):
     keys = payload.get('keys')
-    rep = config.reset_settings(
-        [str(k) for k in keys] if isinstance(keys, list) else None
-    )
+    keys = [str(k) for k in keys] if isinstance(keys, list) else None
+    if not allow_console and (not keys or any(k.startswith("CONSOLE_") for k in keys)):
+        return {"error": "请从本机看板恢复操作台设置。", "_code": 403}
+    rep = config.reset_settings(keys)
     api_settings()['settings'] = rep
     return rep
 
 
 def api_settings_prompt(name, builtin):
+    prompt_id = builtin or name
+    if prompt_settings.registered(prompt_id):
+        detail = prompt_settings.detail(prompt_id)
+        if builtin and detail.get("ok"):
+            detail["builtin"] = builtin
+            detail["source"] = next((s[2] for s in _BUILTIN_PROMPTS if s[0] == builtin), "")
+        return detail
     if builtin:
         label, text = _builtin_prompt_text(builtin)
         if not label:
@@ -6016,6 +5424,8 @@ def api_settings_prompt_save(payload):
     仍然接受 `name` 等于文件名（兼容按文件名调的脚本）。
     """
     name = str(payload.get('name') or '')
+    if prompt_settings.registered(name):
+        return prompt_settings.save(name, payload.get('text'), reset=payload.get('reset') is True)
     slots = _prompt_slots()
     slot = next((s for s in slots
                  if s.get('id') == name or s.get('name') == name), None)
@@ -6493,24 +5903,10 @@ def _subject_running() -> str:
     except Exception:
         pass
 
-    try:
-        if kp_batch_mod.is_running():
-            return "批量整理"
-    except Exception:
-        pass
     if _preview_mod().is_running():
         return "教材预习"
-    if textbook_kp_mod.progress().get("active"):
-        return "教材知识点整理"
     if knowledge_links_ai_mod.is_running():
         return "知识联系分析"
-    if _external_terms_mod().is_running():
-        return "外部名词整理"
-    if question_bank.running():
-        return "批量摘取题目"
-    if question_exam_tags.running():
-        return "生成题库考点"
-
     return ""
 
 
@@ -6524,14 +5920,11 @@ def _reset_subject_caches():
     - `_LKP_CACHE`：末级知识点总结目录扫描结果，同上。
     - `_SLIDE_CACHE`：课件页图 `{页号: 文件名}` 目录扫描结果，key 是 deck 目录，
       换库后目录也换了；同样清掉释放内存。
-    - `_KP_OPT_CACHE`：`/api/kp-build/options` 的 20 秒 TTL 缓存。它缓存的是
-      **可整理课件清单 + 预估条数/花费**，是纯当前库数据，**必须**清——
-      留着它，切库后第一次点「一键整理」会看到上一个库的清单。
     - `_code_mtime`/`_CODE_STAMP`（代码指纹）与库无关，**不清**。
     - `core.embed._engine`（嵌入模型单例）**绝不清**：跨学科共享模型是
       设计目标，切库就该零加载开销。
     """
-    n = {"knowledge": 0, "lkp": 0, "slide": 0, "kp_opt": 0}
+    n = {"knowledge": 0, "lkp": 0, "slide": 0}
     knowledge_links_mod.clear_cache()
     with _KNOWLEDGE_LOCK:
         n["knowledge"] = len(_KNOWLEDGE_CACHE)
@@ -6542,11 +5935,6 @@ def _reset_subject_caches():
     with _SLIDE_LOCK:
         n["slide"] = len(_SLIDE_CACHE)
         _SLIDE_CACHE.clear()
-    if _KP_OPT_CACHE.get("data") is not None:
-        n["kp_opt"] = 1
-    _KP_OPT_CACHE["sig"] = None
-    _KP_OPT_CACHE["t"] = 0.0
-    _KP_OPT_CACHE["data"] = None
     return n
 
 
@@ -6584,7 +5972,8 @@ def _share_prog(stage, done, total):
         # dict.update 只吃一个位置参数；这两行原来传了「位置参 + 第二个位置参」，
         # 每次都抛 TypeError 并被下面的 except 吞掉 ⇒ 进度条永远停在「准备中」。
         _SHARE_PROG.update({
-            "stage": _SHARE_STAGE_CN.get(stage, stage),
+            "stage": {"export_collection": "正在打包学习资料", "import_collection": "正在导入学习资料"}
+                .get(stage, _SHARE_STAGE_CN.get(stage, stage)),
             "done": int(done),
             "total": int(total),
         })
@@ -6628,6 +6017,7 @@ def _share_target(slug):
             "db_path": cur["DB_PATH"],
             "log_dir": cur["LOG_DIR"],
             "raw_dir": cur["RAW_DIR"],
+            "notes_dir": cur["NOTES_DIR"],
         }
     p = subjects_mod.paths_of(slug)
     return {
@@ -6636,6 +6026,7 @@ def _share_target(slug):
         "db_path": p["DB_PATH"],
         "log_dir": p["LOG_DIR"],
         "raw_dir": p["RAW_DIR"],
+        "notes_dir": p["NOTES_DIR"],
     }
 
 
@@ -6669,6 +6060,86 @@ def _share_zip_entries(zip_path):
     except (OSError, zipfile.BadZipFile):
         return []
     return sorted(out, key=lambda x: x["name"])
+
+
+def api_share_catalog():
+    with _lock:
+        target = _share_target("")
+    catalog = share_collection.catalog(target["db_path"], target["raw_dir"], target["notes_dir"])
+    return {**catalog, "subject": target["slug"]}
+
+
+def api_share_find(payload):
+    query = str(payload.get("query") or "").strip().casefold()
+    if not query or len(query) > 200:
+        return {"error": "请输入 1–200 个字符来查找子内容"}
+    with _lock:
+        target = _share_target("")
+    if payload.get("expected_subject") != target["slug"]:
+        return {"error": "学科已切换，请重新查找"}
+    return share_collection.find_children(target["db_path"], target["log_dir"], query)
+
+
+def _share_download_path(name):
+    directory = (Path(config.ROOT) / share_mod.SHARE_DIRNAME).resolve()
+    path = directory / name
+    if (not name or name != Path(name).name or path.suffix.lower() != ".zip"
+            or not path.is_file() or path.resolve().parent != directory):
+        raise ValueError("未找到导出的分享包")
+    return path
+
+
+def _share_upload_root():
+    return Path(config.ROOT) / share_mod.SHARE_DIRNAME / ".incoming"
+
+
+def api_share_upload(handler, name):
+    length = _int_arg(handler.headers.get("Content-Length"), 0)
+    if not name.lower().endswith(".zip"):
+        raise ValueError("请选择 ZIP 分享包")
+    if not 0 < length <= share_collection.MAX_BYTES:
+        raise ValueError("分享包为空或超过 64 GB")
+    directory = _share_upload_root()
+    directory.mkdir(parents=True, exist_ok=True)
+    if length > shutil.disk_usage(directory).free:
+        raise ValueError("磁盘空间不足，无法保存上传的分享包")
+    for staged in directory.glob("*.zip"):
+        if re.fullmatch(r"[a-f0-9]{32}\.zip", staged.name):
+            try:
+                if time.time() - staged.stat().st_mtime > 86400:
+                    staged.unlink()
+            except OSError:
+                pass
+    token = uuid.uuid4().hex
+    staging = directory / f"{token}.part"
+    destination = directory / f"{token}.zip"
+    try:
+        with staging.open("xb") as output:
+            remaining = length
+            while remaining:
+                block = handler.rfile.read(min(remaining, 1 << 20))
+                if not block:
+                    raise ValueError("上传中断，请重新拖放分享包")
+                output.write(block)
+                remaining -= len(block)
+        share_mod.read_manifest(staging)
+        staging.replace(destination)
+    finally:
+        staging.unlink(missing_ok=True)
+    return {"upload_id": token, "name": _safe_filename(name)}
+
+
+def _share_input(payload):
+    token = payload.get("upload_id")
+    if token is not None:
+        if not isinstance(token, str) or not re.fullmatch(r"[a-f0-9]{32}", token):
+            raise ValueError("上传编号无效，请重新拖放分享包")
+        path = _share_upload_root() / f"{token}.zip"
+        if not path.is_file():
+            raise ValueError("上传已过期，请重新拖放分享包")
+        return path
+    path = Path(str(payload.get("zip") or ""))
+    return _share_download_path(path.name)
 
 
 def api_share_packages():
@@ -6723,6 +6194,8 @@ def api_share_estimate(payload):
         tgt = _share_target('')
     except subjects_mod.SubjectError as e:
         return {'error': str(e)}
+    if payload.get("expected_subject", tgt["slug"]) != tgt["slug"]:
+        return {"error": "学科已切换，请重新选择导出内容"}
 
     if not Path(tgt['db_path']).is_file():
         return {'error': '当前库还没有建好（%s 不存在）' % tgt['db_path']}
@@ -6820,10 +6293,20 @@ def api_share_export(payload):
 
     if payload.get("expected_subject", tgt["slug"]) != tgt["slug"]:
         return {"error": "学科已切换，请重新打开分享包清单"}
-    _share_prog_reset()
     t0 = time.time()
     try:
         with _SHARE_LOCK:
+            _share_prog_reset()
+            if payload.get("scope") in {"subject", "selection"}:
+                subject = share_mod._subject_of(tgt["log_dir"], tgt["root"])
+                result = share_collection.export_collection(
+                    db_path=tgt["db_path"], log_dir=tgt["log_dir"], raw_dir=tgt["raw_dir"], root=tgt["root"],
+                    subject=subject, whole=payload["scope"] == "subject", selections=payload,
+                    with_original=with_original, with_pages=with_pages, notes_dir=tgt["notes_dir"],
+                    with_notes=payload.get("with_notes") is True, note=note, progress=_share_prog)
+                path = Path(result["zip"])
+                _share_prog_done()
+                return {**result, "ok": True, "name": path.name, "elapsed": round(time.time() - t0, 1)}
             res = share_mod.export_doc(
                 doc_id, None,
                 db_path=tgt["db_path"], log_dir=tgt["log_dir"],
@@ -6832,7 +6315,9 @@ def api_share_export(payload):
                 exported_by=str(payload.get("by") or ""), note=note,
                 progress=_share_prog, children=payload.get('children'),
                 minimize_context=payload.get('minimize_context') is True,
+                unique_output=True, preserve_raw_path=True,
             )
+            _share_prog_done()
     except share_mod.ShareError as e:
         _share_prog_done(str(e))
         return {"error": str(e), "kind": "share", "elapsed": round(time.time() - t0, 1)}
@@ -6840,7 +6325,6 @@ def api_share_export(payload):
         msg = f"导出失败：{type(e).__name__}: {e}"
         _share_prog_done(msg)
         return {'error': msg, 'elapsed': round(time.time() - t0, 1)}
-    _share_prog_done()
     z = Path(res["zip"])
     return {
         "ok": True,
@@ -6870,26 +6354,19 @@ def api_share_inspect(payload):
     `documents.content_hash`——与 `import_package` 真正那道闸同一判据。
     结构完整性交给 `inspect_package(deep=True)`（逐条 sha256 核对）。
     """
-    zip_arg = str(payload.get("zip") or "").strip().strip('"').strip("'")
-    if not zip_arg:
-        return {"error": "请先填写分享包路径"}
-    zp = Path(zip_arg).expanduser()
-    if not zp.is_file():
-        return {
-            "error": "找不到分享包：%s（看板在本机运行，填本机完整路径即可）" % zp,
-            "kind": "package",
-        }
     try:
+        zp = _share_input(payload)
+        tgt = _share_target(str(payload.get("subject") or ""))
+        if share_mod.read_manifest(zp).get("format") == share_collection.FORMAT:
+            collection = share_collection.inspect_collection(zp, db_path=tgt["db_path"], raw_dir=tgt["raw_dir"],
+                                                             notes_dir=tgt["notes_dir"])
+            return {**collection, "ok": True, "collection": True, "target": {"slug": tgt["slug"]}}
         info = share_mod.inspect_package(zp, deep=True)
-    except share_mod.ShareError as e:
+    except (share_mod.ShareError, ValueError) as e:
         return {"error": str(e), "kind": "package"}
     except Exception as e:
         return {"error": f"{type(e).__name__}: {e}", "kind": "package"}
 
-    try:
-        tgt = _share_target(str(payload.get("subject") or ""))
-    except subjects_mod.SubjectError as e:
-        return {"error": str(e), "kind": "subject"}
 
     man = info.get("manifest") or {}
     src = man.get("source") or {}
@@ -6946,19 +6423,16 @@ def api_share_inspect(payload):
         "est_seconds": max(2, int(round(int(counts.get("chunks") or 0) / 300.0)) + 1),
     }
 
-    if not dbp.is_file():
-        out["db_note"] = "目标库还没建好，第一次导入会自动建库"
-        return out
-
-    conn = db.connect(dbp)
+    conn = db.connect(dbp) if dbp.is_file() else None
     try:
-        lm, ld = share_mod.local_embedding_identity(conn)
+        lm, ld = (share_mod.local_embedding_identity(conn) if conn is not None
+                  else (config.EMBED_MODEL_REPO, config.EMBED_DIM))
         out["local_embedding"] = {"model": lm, "dim": ld}
         try:
             pm, pd = str(emb.get("model") or ""), int(emb.get("dim") or 0)
         except (TypeError, ValueError):
             pm, pd = "", 0
-        if (pm, pd) != (lm, ld):
+        if out["embeddings_n"] and (pm, pd) != (lm, ld):
             out["importable"] = False
             out["reason_kind"] = "model"
             out["reason"] = (
@@ -6966,7 +6440,7 @@ def api_share_inspect(payload):
                 % (pm, pd, lm, ld, lm, ld)
             )
         ch = doc.get("content_hash")
-        if ch:
+        if ch and conn is not None:
             hit = conn.execute(
                 "SELECT id,title,path FROM documents WHERE content_hash=? ORDER BY id LIMIT 1",
                 (ch,),
@@ -6978,18 +6452,18 @@ def api_share_inspect(payload):
                     "path": hit["path"],
                 }
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
     return out
 
 
 def api_share_import(payload):
     """Import into the selected subject using transactional conflict handling."""
-    zip_arg = str(payload.get("zip") or "").strip().strip('"').strip("'")
-    if not zip_arg:
-        return {"error": "请先填写分享包路径"}
-    zp = Path(zip_arg).expanduser()
-    if not zp.is_file():
-        return {"error": "找不到分享包：%s" % zp, "kind": "package"}
+    try:
+        zp = _share_input(payload)
+    except ValueError as exc:
+        return {"error": str(exc), "kind": "package"}
+    package_name = _safe_filename(str(payload.get("name") or zp.name))
     on_conflict = str(payload.get("on_conflict") or "skip")
     if on_conflict not in ("skip", "merge", "overwrite"):
         return {"error": "未知的冲突处理方式：%s" % on_conflict}
@@ -6997,17 +6471,31 @@ def api_share_import(payload):
         tgt = _share_target(str(payload.get("subject") or ""))
     except subjects_mod.SubjectError as e:
         return {"error": str(e), "kind": "subject"}
-    _share_prog_reset()
     t0 = time.time()
     try:
-        with _INGEST_LOCK:
+        with _SHARE_LOCK, _INGEST_LOCK:
+            _share_prog_reset()
+            if share_mod.read_manifest(zp).get("format") == share_collection.FORMAT:
+                result = share_collection.import_collection(zp, db_path=tgt["db_path"], log_dir=tgt["log_dir"],
+                                                            raw_dir=tgt["raw_dir"], root=tgt["root"], notes_dir=tgt["notes_dir"],
+                                                            conflict_action=on_conflict, progress=_share_prog,
+                                                            package_name=package_name)
+                _share_prog_done()
+                if payload.get("upload_id") and result["status"] != "partial":
+                    zp.unlink(missing_ok=True)
+                return {**result, "ok": True, "collection": True, "target": {"slug": tgt["slug"]},
+                        "elapsed": round(time.time() - t0, 1)}
             res = share_mod.import_package(
                 str(zp),
                 db_path=tgt["db_path"], log_dir=tgt["log_dir"],
                 raw_dir=tgt["raw_dir"], root=tgt["root"],
                 conflict_action=on_conflict,
                 progress=_share_prog,
+                package_name=package_name,
             )
+            _share_prog_done()
+            if payload.get("upload_id"):
+                zp.unlink(missing_ok=True)
     except share_mod.ShareError as e:
         _share_prog_done(str(e))
         return {
@@ -7022,7 +6510,6 @@ def api_share_import(payload):
             "error": "导入失败：" + msg,
             "elapsed": round(time.time() - t0, 1),
         }
-    _share_prog_done()
     took = round(time.time() - t0, 1)
     out = {
         "ok": True,
@@ -7153,6 +6640,13 @@ def api_subjects_rename(payload):
     return d
 
 
+def _unique_review_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("清除自测请求包含重复字段，请重新选择课件。")
+    return fields
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = 'study_agent-dashboard'
 
@@ -7201,10 +6695,20 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"error": f"读图失败：{e}"}, 500)
         self._send(200, body, "image/png")
 
-    def _teach_page(self, doc_id, page, dpi) -> None:
+    def _teach_page(self, doc_id, page, dpi, subject=None) -> None:
         """教材某页 PNG（task-27）：只放行 role=textbook 的 PDF；
         失败一律 JSON 4xx/5xx（不是 500 空响应），与 /img/slide 同风格。"""
-        png, info = api_teach_page(doc_id, page, dpi)
+        if subject is None:
+            png, info = api_teach_page(doc_id, page, dpi)
+        else:
+            if not study_coach.enabled() or not study_console.browser_request(self):
+                return self._json({"error": "教材原页仅供本机自学教练查看。"}, 403)
+            with _lock:
+                if subject != subjects_mod.current():
+                    return self._json({"error": "学科已变化。"}, 409)
+                png, info = api_teach_page(doc_id, page, dpi)
+            if subject != subjects_mod.current():
+                return self._json({"error": "学科已变化。"}, 409)
         if png is None:
             return self._json({"error": info.get("error") or "教材页图不可用"},
                               int(info.get("code") or 500))
@@ -7213,6 +6717,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if urlparse(self.path).path.startswith("/api/console/"):
             return self._console_request("GET")
+        if urlparse(self.path).path.startswith("/api/review-selftest/"):
+            return self._review_selftest_request("GET")
         return self._dashboard_get()
 
     def _dashboard_get(self):
@@ -7220,6 +6726,28 @@ class Handler(BaseHTTPRequestHandler):
         qs = {k: v[0] for k, v in parse_qs(u.query).items()}
         path = u.path
         try:
+            if path == "/api/study-coach/textbook-pages":
+                if not study_coach.enabled() or not study_console.browser_request(self):
+                    return self._json({"error": "教材原页仅供本机自学教练查看。"}, 403)
+                subject = qs.get("subject")
+                doc_id = qs.get("doc_id")
+                teach = _teach_mod()
+                try:
+                    with _lock, closing(_conn(readonly=True)) as conn:
+                        if subject != subjects_mod.current():
+                            return self._json({"error": "学科已变化。"}, 409)
+                        result = teach.resolve_citation_pages(conn, doc_id, qs.get("start"),
+                                                             qs.get("end"), qs.get("numbering"))
+                except teach.TeachError as exc:
+                    return self._json({"error": str(exc)}, exc.code)
+                if subject != subjects_mod.current():
+                    return self._json({"error": "学科已变化。"}, 409)
+                for page in result["pages"]:
+                    page["url"] = "/api/teach-page?" + urlencode({
+                        "subject": subject, "doc_id": doc_id, "page": page["page"],
+                    })
+                return self._json(result)
+
             if path == "/api/study-coach/page":
                 if not study_coach.enabled() or not study_console.browser_request(self):
                     return self._json({"error": "原件页仅供本机自学教练查看。"}, 403)
@@ -7279,31 +6807,27 @@ class Handler(BaseHTTPRequestHandler):
                         image = None
                 return (self._send(200,image,"image/png") if image else
                         self._json({"error":"原图不在本机，请核对原文件或分享包"},404))
-            if path in ("/api/question-bank", "/api/question-bank/progress", "/api/question-bank/tags/status"):
+            if path == "/api/question-bank":
                 with _lock:
                     subject = subjects_mod.current()
                     if qs.get("subject") and qs["subject"] != subject:
                         return self._json({"error": "学科已切换，请重新打开题库"}, 409)
-                    if path.endswith("/progress"):
-                        return self._json(question_bank.progress(subject))
                     chapter = qs.get("chapter")
                     try:
                         with closing(_conn(readonly=True)) as bank_conn:
-                            if path.endswith("/tags/status"):
-                                return self._json(question_exam_tags.status(bank_conn, qs.get("id")))
                             tags = json.loads(qs.get("tags") or "[]")
                             if not isinstance(tags, list) or len(tags) > 80 or not all(isinstance(tag, str) for tag in tags):
                                 raise ValueError("考点筛选无效")
                             source_id = int(qs["source_id"]) if qs.get("source_id") else None
-                            return self._json({"coach_mode": study_coach.enabled(), **question_bank.view(bank_conn, "" if chapter == "unassigned" else chapter,
+                            return self._json(question_bank.view(bank_conn, "" if chapter == "unassigned" else chapter,
                                                                  _int_arg(qs.get("offset"), 0), set(tags),
-                                                                 source_id=source_id, question_type=qs.get("question_type"))})
+                                                                 source_id=source_id, question_type=qs.get("question_type")))
                     except (ValueError, OSError, sqlite3.Error) as exc:
                         return self._json({"error": str(exc)}, 400)
             if path == "/api/ingest/progress":
                 return self._json(api_ingest_progress())
             if path == "/api/ingest/options":
-                return self._json({"auto_kp": bool(config.value_int("INGEST_AUTO_KP", 1))})
+                return self._json({"auto_kp": False})
             if path == "/api/knowledge-links":
                 with _lock:
                     link_db, link_log = Path(config.DB_PATH), Path(config.LOG_DIR)
@@ -7319,47 +6843,51 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json_auto(result)
                 except (ValueError, OSError, sqlite3.Error) as e:
                     return self._json_auto({"ok": False, "error": str(e)})
-            if path == "/api/kp-build/progress":
-                return self._json(api_kp_build_progress())
-            # 预习进度（task-24）：与 kp-build 同构；必须进锁之前，否则生成中读不到进度
             if path == "/api/preview/progress":
                 return self._json(api_preview_progress())
             if path == "/api/textbook-batch/progress":
                 return self._json(textbook_batch_mod.snapshot())
-            if path == "/api/textbook-kp/progress":
-                return self._json(textbook_kp_mod.progress())
             if path == "/api/textbook-kp/due":
                 try:
                     return self._json_auto(textbook_kp_mod.due_chapters())
                 except (OSError, sqlite3.Error) as e:
                     return self._json_auto({"ok": False, "error": str(e)})
-            if path in ("/api/textbook-kp/estimate", "/api/textbook-kp/doc"):
+            if path == "/api/textbook-kp/doc":
                 doc_id = _int_arg(qs.get("doc_id"), 0)
                 chapter = _int_arg(qs.get("chapter"), 0)
                 if doc_id <= 0 or chapter <= 0:
                     return self._json_auto({"ok": False, "error": "请选择教材和章节"})
                 try:
-                    if path.endswith("/estimate"):
-                        result = textbook_kp_mod.estimate(doc_id, chapter, force=qs.get("force") == "1")
-                    else:
-                        result = textbook_kp_mod.read_summary(doc_id, chapter)
-                    return self._json_auto(result)
+                    return self._json_auto(textbook_kp_mod.read_summary(doc_id, chapter))
                 except (ValueError, OSError, sqlite3.Error) as e:
                     return self._json_auto({"ok": False, "error": str(e)})
             # ---------------- 复习流程（task-33，锁外：纯文件/进程内） ----------------
-            if path == "/api/review/selftest":
-                with _lock:
-                    return self._json_auto(api_review_selftest(
-                        _int_arg(qs.get("doc_id"), 0)))
-            if path == "/api/review/selftest/status":
-                return self._json_auto(api_review_selftest_status(
-                    _int_arg(qs.get("doc_id"), 0)))
             if path == "/api/ingest/batch/progress":
                 return self._json(pool_mod.snapshot(qs.get("batch") or None))
-            if path == "/api/kp-build/batch/progress":
-                return self._json(api_kp_build_batch_progress())
             if path == "/api/share/progress":
                 return self._json_auto(api_share_progress())
+            if path == "/api/share/catalog":
+                return self._json_auto(api_share_catalog())
+            if path == "/api/share/download":
+                if not study_console.browser_request(self):
+                    return self._json({"error": "请从本机看板下载分享包。"}, 403)
+                try:
+                    file = _share_download_path(qs.get("name", ""))
+                    stream = file.open("rb")
+                except (ValueError, OSError) as exc:
+                    return self._json({"error": str(exc)}, 404)
+                with stream:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/zip")
+                    self.send_header("Content-Length", str(os.fstat(stream.fileno()).st_size))
+                    self.send_header("Content-Disposition", "attachment; filename*=UTF-8''" + quote(file.name))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    try:
+                        shutil.copyfileobj(stream, self.wfile, 1 << 20)
+                    except (ConnectionError, OSError):
+                        pass
+                return
             if path == "/api/share/packages":
                 return self._json_auto(api_share_packages())
 
@@ -7373,7 +6901,8 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/teach-page":
                 return self._teach_page(qs.get("doc_id") or 0,
                                         qs.get("page") or 0,
-                                        qs.get("dpi") or "")
+                                        qs.get("dpi") or "",
+                                        qs.get("subject"))
 
             # ---------------- 页面知识点 ----------------
             if path == "/api/page-kps":
@@ -7474,18 +7003,6 @@ class Handler(BaseHTTPRequestHandler):
                         return self._json_auto(api_review_flow(
                             conn, _int_arg(qs.get("doc_id"), 0)))
                     # ---------------- 名词整理（task-36）：预习名词入口状态（只读） ----------------
-                    if path == "/api/terms/preview/options" or path == "/api/terms/preview/status":
-                        return self._json_auto(api_terms_preview_options(
-                            conn, _int_arg(qs.get("doc_id"), 0)))
-                    if path == "/api/terms/textbook-filter/options":
-                        return self._json_auto(api_textbook_terms_filter_options(
-                            conn, _int_arg(qs.get("doc_id"), 0)))
-                    if path == "/api/terms/external/options":
-                        return self._json_auto(api_external_terms_options(
-                            conn, _int_arg(qs.get("doc_id"), 0)))
-                    if path == "/api/terms/external/status":
-                        return self._json_auto(api_external_terms_status(
-                            _int_arg(qs.get("doc_id"), 0)))
                     if path == "/api/mindmap":
                         return self._json(api_mindmap(
                             conn,
@@ -7496,18 +7013,6 @@ class Handler(BaseHTTPRequestHandler):
                             conn,
                             _int_arg(qs.get("doc_id"), 0),
                         ))
-                    if path == "/api/kp-build/options":
-                        return self._json(api_kp_build_options(conn))
-                    if path == "/api/kp-build/batch/options":
-                        result = api_kp_build_batch_options(conn)
-                        if qs.get("doc_id") or qs.get("q"):
-                            doc_id = _int_arg(qs.get("doc_id"), 0)
-                            keyword = str(qs.get("q") or "").strip().casefold()
-                            selected = [row for row in result["documents"]
-                                        if (not doc_id or row["doc_id"] == doc_id)
-                                        and keyword in str(row.get("title") or "").casefold()]
-                            return self._json({"documents": selected, "n": len(selected)})
-                        return self._json(result)
                     if path == "/api/mindmap/kp":
                         return self._json(api_mindmap_kp(
                             _int_arg(qs.get("doc_id"), 0), qs.get("kp_id", "")))
@@ -7572,6 +7077,8 @@ class Handler(BaseHTTPRequestHandler):
             u = urlparse(self.path)
             if u.path.startswith("/api/console/"):
                 return self._console_request("POST")
+            if u.path.startswith("/api/review-selftest/"):
+                return self._review_selftest_request("POST")
             if u.path.startswith("/api/timetable/") and not study_console.browser_request(self, post=True):
                 return self._json({"error": "请从本机看板修改课程表。"}, 403)
             if u.path == "/api/timetable/prepare":
@@ -7584,6 +7091,16 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json({"error": str(exc)}, 400)
                 return self._json(result)
             ctype = self.headers.get("Content-Type", "")
+            if u.path == "/api/share/upload":
+                if not study_console.browser_request(self) or self.headers.get_content_type() != "application/octet-stream":
+                    return self._json({"error": "请从本机看板上传分享包。"}, 403)
+                try:
+                    name = parse_qs(u.query).get("name", [""])[0]
+                    return self._json_auto(api_share_upload(self, name))
+                except (ValueError, OSError, share_mod.ShareError) as exc:
+                    return self._json({"error": str(exc)}, 400)
+            if u.path.startswith("/api/share/") and not study_console.browser_request(self, post=True):
+                return self._json({"error": "请从本机看板处理分享包。"}, 403)
 
             # 资料页上传单个文件，其他入口仍可提交 multipart 表单。
             if u.path == "/api/upload":
@@ -7602,27 +7119,6 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(api_upload(self))
 
             # 独立的外部名词资料导入：文件只暂存于知识点日志目录，完成后由 worker 清理。
-            if u.path == "/api/terms/external/import":
-                if study_coach.enabled():
-                    return self._json({"error": "请在操作台请求整理课件重点名词。"}, 400)
-                with _lock:
-                    upload_db = Path(config.DB_PATH)
-                    run_dir = (Path(config.LOG_DIR) / "knowledge" / "_external_terms_uploads"
-                               / uuid.uuid4().hex)
-                try:
-                    fields = {}
-                    saved = _parse_multipart_stream(self, fields, lambda: run_dir)
-                    if not saved:
-                        raise ValueError("请选择至少一份外部名词资料")
-                    paths = [run_dir / item["name"] for item in saved]
-                    with _lock:
-                        if upload_db != Path(config.DB_PATH):
-                            raise ValueError("上传期间学科已切换，请重新选择课件")
-                        result = api_external_terms_start(fields.get("doc_id"), paths, run_dir)
-                    return self._json_auto(result)
-                except Exception as e:  # noqa: BLE001
-                    shutil.rmtree(run_dir, ignore_errors=True)
-                    return self._json({"ok": False, "error": str(e)}, 400)
 
             # 流式对话：直接透传（SSE），不能包 JSON
             if u.path == "/api/chat/stream":
@@ -7665,10 +7161,6 @@ class Handler(BaseHTTPRequestHandler):
                 direct = _console_dashboard.executing_direct
                 if u.path in ("/api/ingest", "/api/ingest/batch", "/api/ingest/batch/retry") and not direct:
                     return self._json({"error": "课件和考试资料留在原件目录。教材请使用按章入库。"}, 400)
-                if u.path in ("/api/kp-build", "/api/kp-build/batch", "/api/question-bank/start"):
-                    return self._json({"error": "请使用操作台的「自学教练」，选择教材章节和原件。"}, 400)
-                if u.path in ("/api/question-bank/tags/start", "/api/question-bank/tags/resume", "/api/terms/filter-textbook"):
-                    return self._json({"error": "请使用自学教练的考点研判或名词解释。"}, 400)
                 if u.path == "/api/ingest/textbook" and not direct and any(
                         study_coach.source_category(p) != "教材" for p in (payload.get("paths") or [])):
                     return self._json({"error": "只对教材运行章节入库。"}, 400)
@@ -7692,38 +7184,26 @@ class Handler(BaseHTTPRequestHandler):
 
             # ---------------- 设置 ----------------
             if u.path == "/api/settings":
-                return self._json_auto(api_settings_save(payload))
+                return self._json_auto(api_settings_save(payload, allow_console=study_console.browser_request(self, post=True)))
             if u.path == "/api/settings/reset":
-                return self._json_auto(api_settings_reset(payload))
+                return self._json_auto(api_settings_reset(payload, allow_console=study_console.browser_request(self, post=True)))
             if u.path == "/api/settings/prompt":
+                if not study_console.browser_request(self, post=True):
+                    return self._json({"error": "请在本机看板编辑提示词。"}, 403)
                 return self._json_auto(api_settings_prompt_save(payload))
 
-            if u.path.startswith("/api/question-bank/tags/"):
+            if u.path == "/api/question-bank/tags/edit":
                 with _lock:
                     subject = subjects_mod.current()
                     if payload.get("subject") != subject:
                         return self._json({"error": "学科已切换，请重新打开题库"}, 409)
-                    action = u.path.rsplit("/", 1)[-1]
                     try:
-                        with closing(_conn(readonly=action == "estimate")) as bank_conn:
-                            if action == "estimate":
-                                return self._json(question_exam_tags.estimate(bank_conn, payload))
-                            if action == "edit":
-                                return self._json(question_exam_tags.edit(bank_conn, payload))
-                            if action == "pause":
-                                return self._json(question_exam_tags.pause(bank_conn, payload.get("job_id")))
-                            if action in ("start", "resume"):
-                                busy = _subject_running()
-                                if busy:
-                                    raise ValueError("正在处理" + busy + "，请稍后再生成")
-                                if action == "start":
-                                    return self._json(question_exam_tags.start(bank_conn, subject, payload))
-                                return self._json(question_exam_tags.resume(bank_conn, payload.get("job_id"), subject))
-                            return self._json({"error": "未知的考点操作"}, 404)
+                        with closing(_conn()) as bank_conn:
+                            return self._json(question_exam_tags.edit(bank_conn, payload))
                     except (ValueError, TypeError, OSError, sqlite3.Error) as exc:
                         return self._json({"error": str(exc)}, 400)
 
-            if u.path in ("/api/question-bank/start", "/api/question-bank/assign", "/api/question-bank/clear"):
+            if u.path in ("/api/question-bank/assign", "/api/question-bank/clear"):
                 with _lock:
                     subject = subjects_mod.current()
                     if payload.get("subject") != subject:
@@ -7735,25 +7215,13 @@ class Handler(BaseHTTPRequestHandler):
                             if u.path.endswith("/assign"):
                                 return self._json(question_bank.assign(bank_conn, payload.get("id"), payload.get("chapter")))
                             busy = _subject_running()
-                            if clear:
-                                if busy and not preview:
-                                    return self._json({"error": "正在处理" + busy + "，结束后才能清除数据"}, 409)
-                                return self._json(question_bank.clear_data(bank_conn, subject, payload))
-                            if busy:
-                                raise ValueError("正在处理" + busy + "，请稍后再摘题")
-                            return self._json(question_bank.start(bank_conn, subject, payload))
+                            if busy and not preview:
+                                return self._json({"error": "正在处理" + busy + "，结束后才能清除数据"}, 409)
+                            return self._json(question_bank.clear_data(bank_conn, subject, payload))
                     except (ValueError, TypeError, OSError, sqlite3.Error) as exc:
                         return self._json({"error": str(exc)}, 400)
 
             # ---------------- 知识点构建 ----------------
-            if u.path == "/api/kp-build":
-                config.activate("kp")
-                return self._json(api_kp_build_start(payload))
-            if u.path == "/api/kp-build/batch":
-                config.activate("kp")
-                return self._json(api_kp_build_batch_start(payload))
-            if u.path == "/api/kp-build/batch/cancel":
-                return self._json(api_kp_build_batch_cancel(payload))
             if u.path == "/api/kp-build/clear":
                 with _lock:
                     error = _deletion_subject_error(payload)
@@ -7774,8 +7242,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json_auto({"ok": False, "error": "请先确认预计调用量和费用"})
                 with _lock:
                     return self._json_auto(textbook_batch_mod.start(payload.get("token"), _book_batch_estimate,
-                        _book_batch_launch, lambda mode: api_preview_progress() if mode == "preview" else textbook_kp_mod.progress(),
-                        _book_batch_busy))
+                        _book_batch_launch, lambda mode: api_preview_progress(), _preview_mod().is_running))
             # 起后台线程跑 core/preview.py，HTTP 立刻返回；进度走 /api/preview/progress。
             if u.path == "/api/preview/start":
                 with textbook_batch_mod._lock:
@@ -7829,27 +7296,6 @@ class Handler(BaseHTTPRequestHandler):
                 finally:
                     knowledge_links_ai_mod.release()
 
-            if u.path == "/api/textbook-kp/start":
-                if payload.get("confirmed") is not True:
-                    return self._json_auto({"ok": False, "error": "请先确认预计调用量"})
-                try:
-                    with _lock, textbook_batch_mod._lock:
-                        error = _deletion_subject_error(payload)
-                        if error:
-                            return self._json_auto(error)
-                        if textbook_batch_mod.snapshot().get("active"):
-                            return self._json_auto({"ok": False, "error": "教材批量任务进行中"})
-                        result = textbook_kp_mod.start(
-                            int(payload.get("doc_id") or 0), int(payload.get("chapter") or 0),
-                            str(payload.get("signature") or ""), force=payload.get("force") is True,
-                            max_calls=int(payload.get("max_calls") or 0),
-                            max_output_tokens=int(payload.get("max_output_tokens") or 0),
-                            terms_enabled=(bool(payload.get("terms_enabled"))
-                                           if "terms_enabled" in payload else None))
-                    return self._json_auto(result)
-                except (ValueError, OSError, sqlite3.Error) as e:
-                    return self._json_auto({"ok": False, "error": str(e)})
-
             if u.path == "/api/textbook-kp/review":
                 if not isinstance(payload.get("remembered"), bool):
                     return self._json_auto({"ok": False, "error": "请选择自评结果"})
@@ -7866,14 +7312,6 @@ class Handler(BaseHTTPRequestHandler):
             if u.path == "/api/textbook-supplement/build":
                 return self._json({"ok": False, "error": "该功能已停用，请手动选择课件对应的教材章节"})
 
-            if u.path == "/api/review/selftest/exclusion":
-                with _lock:
-                    try:
-                        return self._json_auto(_review_mod().update_selftest_exclusion(
-                            int(payload.get('doc_id') or 0), str(payload.get('session_id') or ''),
-                            str(payload.get('kp_id') or ''), restore=payload.get('restore') is True))
-                    except (ValueError, TypeError, OSError) as e:
-                        return self._json_auto({'ok': False, 'error': str(e), '_code': 400})
 
             # ---------------- 教材补充：单条 KP 的按需 AI 分析（task-30） ----------------
             # 同步 1 次模型调用（5~20 秒）；不持全局 _lock，避免挡住其它请求。
@@ -7881,16 +7319,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"ok": False, "error": "该功能已停用，请手动选择课件对应的教材章节"})
 
             # ---------------- 复习流程（task-33）：自测提交（锁外，原子写） ----------------
-            if u.path == "/api/review/selftest/submit":
-                return self._json_auto(api_review_selftest_submit(payload))
 
             # ---------------- 名词整理（task-36）：按预习重点名词重新整理（锁外，0 AI、写产物） ----------------
-            if u.path == "/api/terms/build-preview" or u.path == "/api/terms/preview/build":
-                return self._json_auto(api_terms_build_preview(payload))
-
-            # ---------------- 教材章节名词关联筛选（知识点页签显式启动，0 AI） ----------------
-            if u.path == "/api/terms/filter-textbook":
-                return self._json_auto(api_textbook_terms_filter(payload))
 
             # 名词解释 / 教材重点名词的手工维护；CRUD 原子改写产物，不生成备份。
             if u.path == "/api/terms/manage":
@@ -7925,7 +7355,7 @@ class Handler(BaseHTTPRequestHandler):
             if u.path == "/api/ingest":
                 config.activate("ingest")
                 with _INGEST_LOCK:
-                    auto_kp = bool(config.value_int("INGEST_AUTO_KP", 1))
+                    auto_kp = False
                     if "auto_kp" in payload and bool(payload["auto_kp"]) != auto_kp:
                         return self._json({"error": "入库设置已变化，请重新确认"})
                     return self._json(api_ingest(
@@ -7978,6 +7408,8 @@ class Handler(BaseHTTPRequestHandler):
             # ---------------- 分享包（卡 C-0080） ----------------
             if u.path == "/api/share/estimate":
                 return self._json_auto(api_share_estimate(payload))
+            if u.path == "/api/share/find":
+                return self._json_auto(api_share_find(payload))
             if u.path == "/api/share/export":
                 return self._json_auto(api_share_export(payload))
             if u.path == "/api/share/inspect":
@@ -8115,6 +7547,104 @@ class Handler(BaseHTTPRequestHandler):
             # （卡 C-0108：`core/study.py::enroll_deck` / `deck_mark` 按字节码真值补回）。
             self._json({"error": "未知路径"}, 404)
 
+    def _review_selftest_request(self, method):
+        route = urlparse(self.path)
+        action = route.path.removeprefix("/api/review-selftest/")
+        if not study_coach.enabled() or not study_console.browser_request(self, post=method == "POST"):
+            if (method, action) == ("GET", "mistakes"):
+                return self._json({"enabled": False, "courses": []})
+            return self._json({"error": "请在本机自学教练看板使用课件自测。"}, 403)
+        if action not in (("courses", "state", "attempt", "mistakes", "practice") if method == "GET" else ("start", "submit", "clear")):
+            return self._json({"error": "未知的课件自测入口。"}, 404)
+        try:
+            if method == "POST":
+                length = int(self.headers.get("Content-Length", "0"))
+                if not 0 < length <= 4 * 1024 * 1024:
+                    return self._json({"error": "答卷为空或超出提交上限。"}, 413)
+                data = json.loads(self.rfile.read(length),
+                                  object_pairs_hook=_unique_review_fields if action == "clear" else None)
+                if not isinstance(data, dict):
+                    raise ValueError("自测请求需要是 JSON 对象。")
+            else:
+                data = {key: values[0] for key, values in parse_qs(route.query).items()}
+            subject = data.get("subject")
+            console = study_console.console
+            if action == "clear":
+                if data.get("scope", "course") != "course":
+                    raise ValueError("请选择单份课件清除自测记录。")
+                with _lock:
+                    _console_dashboard.same_subject(subject)
+                    return self._json(self._clear_review_selftests(console, subject, data.get("course")))
+            with _lock, closing(_conn(readonly=True)) as conn:
+                _console_dashboard.same_subject(subject)
+                if action == "courses":
+                    return self._json(review_selftest.catalog(conn))
+                if action == "mistakes":
+                    return self._json(review_selftest.mistakes(conn))
+                course = data.get("course")
+                if action == "attempt":
+                    return self._json({"attempt": review_selftest.completed_attempt(conn, course, data.get("attempt_id"))})
+                if action == "practice":
+                    return self._json(review_practice.view(conn, course, _int_arg(data.get("offset"), 0),
+                                                           data.get("question_type"), data.get("tag")))
+                result = review_selftest_harness.state(conn, console, subject, course)
+                if action == "state":
+                    return self._json(result)
+                attempt = result.get("attempt")
+                existing = attempt and attempt["status"]
+                if action == "start":
+                    if existing in ("generating", "ready", "grading", "grading_failed"):
+                        return self._json(result)
+                else:
+                    if not attempt or data.get("attempt_id") != attempt["id"]:
+                        raise ValueError("答卷与当前自测不符，请刷新后继续。")
+                    if existing in ("grading", "done"):
+                        return self._json(result)
+                if review_selftest_harness.active_turn(console, subject):
+                    raise ValueError("已有一条操作台指令正在处理，请完成后重试。")
+                if action == "start":
+                    phase = "generating"
+                    job = review_selftest.begin_generation(conn, course)
+                else:
+                    phase = "grading"
+                    job = review_selftest.begin_grading(conn, course, attempt["id"], data.get("answers"))
+                db_path = Path(config.DB_PATH)
+                try:
+                    task = review_selftest_harness.ReviewTask(phase, job, db_path)
+
+                    def save_result(result_task):
+                        with _lock, closing(db.connect(db_path, immediate=True)) as writer:
+                            _console_dashboard.same_subject(subject)
+                            if db_path != Path(config.DB_PATH):
+                                raise ValueError("学科资料库已变化，请重新打开课件自测。")
+                            return result_task.commit(writer)
+
+                    def finish_failure(error):
+                        with closing(db.connect(db_path, immediate=True)) as writer:
+                            review_selftest.record_failure(writer, task.attempt_id, task.phase, error)
+
+                    address = f"http://127.0.0.1:{self.server.server_port}/api/console/mcp"
+                    console.start(subject, {"prompt": task.user_prompt()}, address,
+                                  coach=task, save_coach=save_result, fail_coach=finish_failure)
+                except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
+                    review_selftest.record_failure(conn, job["id"], phase, study_console.catalog.redact(str(exc)))
+                return self._json(review_selftest_harness.state(conn, console, subject, course))
+        except (ValueError, OSError, RuntimeError, sqlite3.Error, subjects_mod.SubjectError) as exc:
+            return self._json({"error": study_console.catalog.redact(str(exc))[:500]}, 400)
+
+    def _clear_review_selftests(self, console, subject, course):
+        if not isinstance(course, str) or not course:
+            raise ValueError("请选择要清除自测记录的课件。")
+        with console.lock:
+            if console.active:
+                thread, turn = console.active
+                if thread["subject"] == subject and turn.get("review_course_id") == course:
+                    raise ValueError("这份课件正在出题或批改，请在任务结束后清除。")
+            with closing(db.connect(immediate=True)) as conn:
+                ids = review_selftest.clear_attempts(conn, course)
+            console.clear_review_threads(subject, course)
+        return {"deleted": len(ids), "attempt_ids": ids}
+
     def _console_request(self, method):
         route = urlparse(self.path)
         name = route.path.removeprefix("/api/console/")
@@ -8219,17 +7749,23 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"error": study_console.catalog.redact(str(exc))[:500]}, 400)
 
 
-def main():
+class DashboardServer(ThreadingHTTPServer):
+    allow_reuse_address = sys.platform != "win32"
+
+    def server_bind(self):
+        if sys.platform == "win32":
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
+def main(argv=None):
     import argparse
 
     ap = argparse.ArgumentParser(description='学习看板（本地 Web UI）')
-    ap.add_argument('--port', type=int, default=8756)
+    ap.add_argument('--port', type=int, default=1037)
     ap.add_argument('--host', default='127.0.0.1')
     ap.add_argument('--no-open', action='store_true', help='不要自动打开浏览器')
-    args = ap.parse_args()
-
-    if args.host in ('127.0.0.1', 'localhost', '::1'):
-        os.environ.setdefault('STUDY_COACH_MODE', '1')
+    args = ap.parse_args(argv)
 
     subj = subjects_mod.restore()
     config.ensure_dirs()
@@ -8244,7 +7780,11 @@ def main():
     conn.close()
 
     url = f"http://{args.host}:{args.port}/"
-    srv = ThreadingHTTPServer((args.host, args.port), Handler)
+    try:
+        srv = DashboardServer((args.host, args.port), Handler)
+    except OSError as error:
+        print(f"无法监听 {url}，请检查端口占用。{error}", file=sys.stderr)
+        return 1
     print(f"学习看板已启动: {url}")
     print(f"  学科: {subj['name']}（{subj['slug']}）")
     print(f"  资料库: {config.DB_PATH}")

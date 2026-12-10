@@ -96,10 +96,6 @@ READ = {
     "terms": read("课件名词解释", "/api/terms", doc_id=ID),
     "chapter_glossary": read("读取操作台生成的名词解释。省略 chapter 时列出已有成果的章节",
                              "/api/study-coach/terms", chapter=TEXT),
-    "term_filter_options": read("教材名词筛选条件", "/api/terms/textbook-filter/options", doc_id=ID),
-    "courseware_options": read("课件整理清单与费用（可按资料编号或标题关键词查询）",
-                              "/api/kp-build/batch/options", doc_id=ID, q=TEXT),
-    "courseware_progress": read("批量课件知识点进度和每份课件的结果", "/api/kp-build/batch/progress"),
     "textbooks": read("教材清单", "/api/preview/options"),
     "chapters": read("教材章节清单", "/api/preview/chapters", doc_id=ID),
     "preview": read("教材预习结果", "/api/preview/doc", **CH),
@@ -107,7 +103,6 @@ READ = {
     "chapter_binding": read("课件与教材的章节绑定", "/api/deck-chapter", doc_id=ID),
     "questions": read("题库章节、题目与考点", "/api/question-bank", chapter=TEXT, offset=NUMBER,
                       source_id=ID, question_type=choices("choice", "blank", "definition", "short", "written", "calculation", "other")),
-    "exam_tag_progress": read("考点任务进度", "/api/question-bank/tags/status", id=ID),
     "review_queue": read("待复习清单", "/api/queue", limit={**ID, "maximum": 50}),
     "review_items": read("知识点复习条目", "/api/kps"),
     "review_courseware": read("课件复习清单", "/api/review/coursewares"),
@@ -147,26 +142,11 @@ WRITE = {
     "import_path": action("从本机路径导入资料", "/api/import",
                           {"src": TEXT, "sub": TEXT, "recursive": FLAG, "dry_run": FLAG},
                           "从本轮用户指定的本机文件或文件夹导入资料。"),
-    "summarize_courseware": action("批量整理课件知识点", "/api/kp-build/batch",
-                                   {"doc_ids": IDS}, MODEL, "courseware"),
-    "redo_courseware": action("重做课件知识点整理（强制重跑）", "/api/kp-build/batch",
-                              {"doc_ids": IDS}, "会先备份旧产物，再重新生成知识点。" + MODEL, "courseware"),
-    "cancel_courseware": action("停止批量整理课件知识点", "/api/kp-build/batch/cancel", {},
-                                "会停止尚未开始的课件整理。"),
     "clear_courseware_summary": action("清除课件整理产物", "/api/kp-build/clear", {"doc_ids": IDS},
                                          "会永久删除所选课件的知识点产物和备份，原资料留在库中。", "select_documents"),
     "start_preview": action("预习教材章节（可重新生成）", "/api/preview/start", {**CH, "force": FLAG}, MODEL, "preview"),
-    "summarize_chapter": action("整理教材章节知识点（可重新生成）", "/api/textbook-kp/start", {**CH, "force": FLAG}, MODEL, "textbook"),
-    "batch_textbook": action("批量处理教材章节", "/api/textbook-batch/start",
-                             {**DOC, "chapters": IDS, "mode": choices("preview", "textbook")}, MODEL, "batch_textbook"),
     "bind_chapter": action("绑定课件与教材章节", "/api/deck-chapter", {**CH, "book_id": ID}),
-    "extract_questions": action("批量摘取题目与答案", "/api/question-bank/start", {"doc_ids": IDS}, MODEL),
     "assign_question": action("调整题目所属章节", "/api/question-bank/assign", {"id": ID, "chapter": TEXT}),
-    "generate_exam_tags": action("生成题目考点", "/api/question-bank/tags/start",
-                                {"id": ID, "chapter": TEXT}, MODEL, "tags"),
-    "pause_exam_tags": action("暂停考点生成", "/api/question-bank/tags/pause", {"job_id": ID},
-                              "本次任务将暂停，已完成结果会保留。"),
-    "resume_exam_tags": action("继续考点生成", "/api/question-bank/tags/resume", {"job_id": ID}, MODEL),
     "edit_exam_tag": action("修改并锁定题目考点", "/api/question-bank/tags/edit", {"id": ID, "tag": {**TEXT, "maxLength": 10}}),
     "clear_bank": action("清除题库数据", "/api/question-bank/clear", {"scope": choices("questions", "exam_tags")},
                          "永久清除当前学科所选的数据。清除摘题会同时清除相应答案、考点及缓存。", "clear"),
@@ -199,12 +179,6 @@ WRITE = {
                        "term": TEXT, "en": TEXT, "definition": BODY}, "更新名词释义和关联位置的显示。"),
     "delete_term": action("删除课件名词", "/api/terms/manage", {**DOC, "index": NUMBER, "expected_term": TEXT},
                           "永久移除所选名词及其关联位置的显示。"),
-    "filter_terms": action("按关联度筛选教材名词", "/api/terms/filter-textbook",
-                           {**DOC, "threshold": {"type": "number", "minimum": 0, "maximum": 1}}),
-    "export_share": action("导出资料及子文件分享包", "/api/share/export", DOC,
-                           "在本机分享目录创建包含原文件及派生内容的分享包。", "export"),
-    "import_share": action("导入本机分享包", "/api/share/import", {"name": TEXT},
-                           "导入当前学科，遇到重复内容会跳过。", "import"),
     "create_subject": action("新建并进入学科", "/api/subjects/create", {"name": TEXT}, "会创建新学科并切换到新学科。"),
     "switch_subject": action("切换学科", "/api/subjects/switch", {"slug": TEXT}, "会切换整个看板的当前学科。"),
     "rename_subject": action("修改学科名称", "/api/subjects/rename", {"slug": TEXT, "name": TEXT},
@@ -212,9 +186,6 @@ WRITE = {
     "analyze_knowledge_link": action("用 AI 分析两项知识点的关联", "/api/knowledge-links/analyze",
                                     {**DOC, "kp_id": TEXT, "target_doc_id": ID, "target_kp_id": TEXT,
                                      "via_kp_id": TEXT}, "根据两侧原始出处分析，预计调用模型一次。", "knowledge_link"),
-    "learning_preferences": action("更新学习联动设置", "/api/settings",
-                                   {"auto_summarize_courseware": FLAG, "auto_summarize_textbook": FLAG},
-                                   "应用到后续入库或预习任务。"),
 }
 
 PAGES = {
@@ -223,7 +194,7 @@ PAGES = {
     "overview": "打开总览", "materials": "打开资料中心", "upload": "打开资料上传或教材入库",
     "share": "打开分享包导入与导出", "data_delete": "打开资料删除与清理",
     "bank": "打开题库", "bank_clear": "打开题库数据清理", "kps": "打开知识点",
-    "term_import": "打开名词解释导入", "term_edit": "打开名词解释编辑",
+    "term_edit": "打开名词解释编辑",
     "knowledge_links": "打开知识点关联分析", "preview": "打开教材预习",
     "review": "打开复习和自测", "assistant": "打开问答", "notes": "打开笔记",
     "mistakes": "打开错题", "settings": "打开设置", "guide": "开始新手指引",
@@ -231,9 +202,9 @@ PAGES = {
 
 CATALOG = [
     {"title": "查询", "items": ["资料与出处", "知识点和名词", "预习结果", "题库和考点", "复习、笔记和错题", "任务进度"]},
-    {"title": "确认后执行", "items": ["资料入库与重试", "教材预习", "知识点整理与重做", "知识点关联分析",
-                                     "摘题与生成考点", "章节归属", "资料和笔记管理", "分享包", "复习记录", "学科管理"]},
-    {"title": "打开对应功能", "items": ["文件上传", "外部名词导入", "模型密钥设置"]},
+    {"title": "确认后执行", "items": ["资料入库与重试", "教材预习", "知识点关联分析",
+                                     "章节归属", "资料和笔记管理", "分享包", "复习记录", "学科管理"]},
+    {"title": "打开对应功能", "items": ["文件上传", "模型密钥设置"]},
 ]
 
 _SECRET = re.compile(r"(?i)(?:sk-[A-Za-z0-9_-]{12,}|bearer [A-Za-z0-9._-]{12,})")
@@ -304,15 +275,12 @@ OPTIONAL = {
     "estimate_ingest": set(INGEST_OPTIONS),
     "ingest_books": {"force", "with_figures"}, "cancel_ingest": {"batch_id"}, "retry_ingest": {"workers"},
     "import_path": {"recursive", "dry_run"}, "ingest_progress": {"batch"},
-    "courseware_options": {"doc_id", "q"},
     "outline": {"doc_id"}, "terms": {"doc_id"}, "search": {"k"},
     "questions": {"chapter", "offset", "source_id", "question_type"},
-    "exam_tag_progress": {"id"}, "review_queue": {"limit"}, "save_note": {"title"},
-    "generate_exam_tags": {"id", "chapter"},
+    "review_queue": {"limit"}, "save_note": {"title"},
     "add_term": {"en"}, "edit_term": {"en"},
-    "start_preview": {"force"}, "summarize_chapter": {"force"},
+    "start_preview": {"force"},
     "analyze_knowledge_link": {"via_kp_id"},
-    "learning_preferences": {"auto_summarize_courseware", "auto_summarize_textbook"},
 }
 
 
@@ -324,10 +292,6 @@ def validate(name, cap, args):
     for key, value in args.items():
         if not _valid(value, cap.fields[key]):
             raise ValueError("参数格式无效：" + key)
-    if name == "generate_exam_tags" and len(args) != 1:
-        raise ValueError("仅选择一个题目 ID 或一个章节标识。")
-    if name == "learning_preferences" and not args:
-        raise ValueError("请选择要调整的学习联动开关。")
     if name == "edit_lesson" and not args.keys() & LESSON_FIELDS.keys():
         raise ValueError("请填写要修改的课程字段。")
     return args.copy()

@@ -1,7 +1,5 @@
-# Copyright (c) 2026 潜声海豚 <2227663973@qq.com>. All rights reserved.
-# 本源码为著作权人私有作品，适用项目根目录 LICENSE（专有许可）。
-# 允许个人安装与使用；禁止反向工程、修改、再分发、商业使用及声称原创。
-# 本软件不含源码，按「现状」提供；详见 NOTICE.txt。     
+# Copyright (c) 2026 潜声海豚
+# SPDX-License-Identifier: MIT
 # File-ID: SA-14-5b541d5e   (project study_agent; keep this line)
 """全局结构分析：让大模型看完整份课件，画出一张**思维导图**，
 并给出每一页在导图中的完整路径。
@@ -53,7 +51,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import config
+from . import config, prompt_settings
 
 # 每页喂给模型的字符预算。做层级判断不需要全文——这也是它便宜的原因
 # （一份 37 页课件约 4600 输入 token，实测 CNY0.0085）。
@@ -332,7 +330,7 @@ def _pages_input(conn, doc_id: int, deck: str, src: Path) -> list[dict]:
 
 def build_prompt(deck, pages):
     lines = [
-        PROMPT_HEAD,
+        prompt_settings.get("ingest_outline", PROMPT_HEAD),
         f"课件名称：{deck}",
         f"共 {len(pages)} 页。",
         "",

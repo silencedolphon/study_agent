@@ -1,8 +1,8 @@
 // Every startup attempt has its own SDK client. A timeout after submitting a
 // prompt could leave work running in DeepSeek, so replay only the handshake.
-const STARTUP_BUDGETS = [40_000, 60_000];
-
-export async function runTurn({createHarness, prompt, signal, isStartupTimeout, report, trace, modelBudget = 105_000}){
+export async function runTurn({
+  createHarness, prompt, signal, isStartupTimeout, report, trace, startupBudget = 40_000, modelBudget = 105_000,
+}){
   if (signal.aborted) return {kind: 'stopped'};
   let abort;
   const stopped = new Promise(resolve => {
@@ -11,7 +11,8 @@ export async function runTurn({createHarness, prompt, signal, isStartupTimeout, 
   });
   let harness, timer, phase = 'startup';
   try {
-    for (const [index, budget] of STARTUP_BUDGETS.entries()){
+    const startupBudgets = [startupBudget, Math.round(startupBudget * 1.5)];
+    for (const [index, budget] of startupBudgets.entries()){
       if (signal.aborted) return {kind: 'stopped'};
       harness = createHarness(budget);
       try {
@@ -20,7 +21,7 @@ export async function runTurn({createHarness, prompt, signal, isStartupTimeout, 
         break;
       } catch(error) {
         if (!isStartupTimeout(error)) throw error;
-        if (index === STARTUP_BUDGETS.length - 1){
+        if (index === startupBudgets.length - 1){
           return {kind: 'startup_timeout', diagnostic: String(error.message || error)};
         }
         report('retrying');

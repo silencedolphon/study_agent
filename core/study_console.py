@@ -18,13 +18,12 @@ import sqlite3
 import time
 from urllib.parse import urlsplit
 
-from core import chat, config, db, study_coach, timetable_cli
+from core import chat, config, db, prompt_settings, study_coach, timetable_cli
 from core import console_capabilities as catalog
 
 ROOT = Path(__file__).resolve().parents[1]
-RUNTIME = ROOT / "_work" / "dsh-runtime"
-SCRIPTS = ROOT / "tools" / "study_console"
-MODEL = "deepseek-v4-flash"
+RUNTIME = config.BUNDLE_ROOT / ".runtime" / "harness"
+SCRIPTS = config.BUNDLE_ROOT / "tools" / "study_console"
 LOG = logging.getLogger(__name__)
 HISTORY_INLINE = 36_000
 TEXT_PAGE = 22_000
@@ -43,56 +42,71 @@ QUESTION_INSTRUCTIONS = (
     "收到答案后继续本轮任务。用户跳过时不要将其当成同意。不要用提问卡索取密钥或作为删除等操作的授权。"
 )
 
-DESK_RETIRED = frozenset((
-    "summarize_courseware", "redo_courseware",
-    "summarize_chapter", "batch_textbook", "extract_questions", "generate_exam_tags", "resume_exam_tags",
-    "add_term", "edit_term", "delete_term", "filter_terms",
-))
-DESK_RETIRED_TOOLS = frozenset(verb + "_" + name for verb in ("propose", "execute") for name in DESK_RETIRED) | {
-    "read_term_filter_options",
-}
 
 
-def console_instructions():
+DESK_RETIRED_TOOLS = {f"{verb}_{name}_term" for verb in ("propose", "execute")
+                      for name in ("add", "edit", "delete")}
+
+CONSOLE_BASE = INSTRUCTIONS + QUESTION_INSTRUCTIONS
+TIMETABLE_CREDENTIAL_RULE = "不要在对话或提问卡索取 cURL、Cookie、账号、密码或验证码，只收集已有文件的本机路径。"
+TIMETABLE_PROMPT = (
+    "课程表属于整个看板。课程表指令直接用 read_timetable 查现有课程，按用户要求用 execute_add_lesson、"
+    "execute_edit_lesson、execute_delete_lesson 写入；修改与删除用查询返回的编号和 revision。"
+    "星期一到星期日对应 1 到 7，时间用 24 小时制，支持节次、学期、周次和教师。修改仅作用于看板本地课表。"
+    "调课只涉及某一周时，保留其他周次的原安排，只为被调课的周次调整时间或地点。"
+    "用户要从教务系统获取、抓取、导出或导入课表时，先用 skill 加载 timetable-pipeline，按该技能完整执行原 CLI 流程。"
+    "用户要提交已经准备好的总览导入时，用 read_timetable_imports 和 execute_import_timetable。"
+    "{credential_rule}"
+    "只有课程表任务时无需查教材或派发子代理。"
+)
+DESK_PROMPT = ("{base}\nexecute 工具在本轮直接写入看板，按执行结果回复。"
+    "只执行本轮用户明确要求的写入。删除需要本轮明确给出当前目标的完整名称或编号；询问、否定或引用不算指令。"
+    "重做精讲直接保存覆盖，绝不能附带移除资料或删除旧稿；新旧版本可能共用同一记录。"
+    "新建并进入学科或切换学科成功后，直接报告结果并结束本轮。"
+    "你是学科主代理。处理学习请求时先用 study_library 盘点当时学科的教材章节、课件和考试资料。"
+    "{timetable}"
+    "空库时引导用户把教材拖到输入框或点击添加教材；如果用户已上传教材并要求导入，直接登记教材入库。"
+    "用户用自然语言要求课件精讲、重点名词、摘题、考点聚焦或章节自测时，自行根据用户目标和资料规划，"
+    "用 study_plan 按章节登记任务，记录各自的 task_id、选定原件和简短计划。调用 study_worker 时传入要派发的 task_ids。"
+    "并行度由你根据章节数量、工作量和依赖关系决定：互不依赖的章节可以在同一次 study_worker 调用中派出多名原生子代理，"
+    "每批最多 {max_workers} 名；同章有先后依赖的任务按顺序派发。不要把全书摘题压给一名子代理。"
+    "摘题先从资料清单找有目标章节的已入库教材；仅当教材缺少可用的分章结果时安排教材分章入库。"
+    "习题集、试卷等考试资料和课件直接选用资料目录中的原件，附件尚未保存时只添加原件。"
+    "禁止把考试资料入库或重建索引作为摘题前提。"
+    "按来源分派摘题。两者都要摘时，先处理教材再处理习题集。教材用 kind=questions，PDF 习题集先用 study_workbook 分别核对其原书章号、习题和答案页及同名教材章节，"
+    "再以 kind=workbook 逐章登记，每个原书章只由一名子代理处理。按章名归档，绝不因章号相同强行匹配。"
+    "有歧义时向用户确认目标章节，其他已明确的章节继续执行。续跑先比对原件题号清单，只补缺项。"
+    "按来源报告实际覆盖，不能以已有题数、样本量或题库看起来够用为由跳过。"
+    "查看既有成果时才走只读查询；生成请求应实际执行。需要选择时仅澄清实质歧义。"
+    "已经明确请求的生成操作可以直接派发。以工具报告的保存结果为准。"
+    "整理重点名词时选定对应课件和教材章节，要求子代理核对原文中的中英对照及释义，两项都有出处才收录。"
+    "操作台生成的重点名词会自动出现在知识点页的名词解释栏，"
+    "查看既有名词用 read_chapter_glossary。"
+    "精讲、名词和摘题默认直接读原件。课件拼版 PDF 在登记 study_plan 时自动拆成一页一张。旧版 .ppt/.doc 自动转换，"
+    "成功后直接派发，用户也可单独要求 execute_convert_office。"
+    "用户明确要求入库或重建索引时可直接执行旧入库能力：课件和普通资料用 execute_ingest_courseware，"
+    "教材和考试资料用 execute_ingest_books。批量预估、启动、进度、取消和重试走相应工具；"
+    "一次入库全部待处理的普通资料用 execute_ingest_pending。执行前以预估和当前入库设置为准。"
+    "明确给出本机绝对文件或文件夹路径时用 execute_import_path。优先用已上传的附件和当前资料清单。"
+    "不要调用旧摘题、课件总结和名词筛选程序。")
+
+
+def console_instructions(max_workers=config.CONSOLE_DEFAULT_MAX_SUBAGENTS):
     if study_coach.enabled():
-        return INSTRUCTIONS + QUESTION_INSTRUCTIONS + ("\nexecute 工具在本轮直接写入看板，按执行结果回复。"
-            "只执行本轮用户明确要求的写入。删除需要本轮明确给出当前目标的完整名称或编号；询问、否定或引用不算指令。"
-            "重做精讲直接保存覆盖，绝不能附带移除资料或删除旧稿；新旧版本可能共用同一记录。"
-            "新建并进入学科或切换学科成功后，直接报告结果并结束本轮。"
-            "你是学科主代理。处理学习请求时先用 study_library 盘点当时学科的教材章节、课件和考试资料。"
-            "课程表属于整个看板。课程表指令直接用 read_timetable 查现有课程，按用户要求用 execute_add_lesson、"
-            "execute_edit_lesson、execute_delete_lesson 写入；修改与删除用查询返回的编号和 revision。"
-            "星期一到星期日对应 1 到 7，时间用 24 小时制，支持节次、学期、周次和教师。修改仅作用于看板本地课表。"
-            "调课只涉及某一周时，保留其他周次的原安排，只为被调课的周次调整时间或地点。"
-            "用户要从教务系统获取、抓取、导出或导入课表时，先用 skill 加载 timetable-pipeline，按该技能完整执行原 CLI 流程。"
-            "用户要提交已经准备好的总览导入时，用 read_timetable_imports 和 execute_import_timetable。"
-            "不要在对话或提问卡索取 cURL、Cookie、账号、密码或验证码，只收集已有文件的本机路径。"
-            "只有课程表任务时无需查教材或派发子代理。"
-            "空库时引导用户把教材拖到输入框或点击添加教材；如果用户已上传教材并要求导入，直接登记教材入库。"
-            "用户用自然语言要求课件精讲、重点名词、摘题、考点聚焦或章节自测时，自行根据用户目标和资料规划，"
-            "用 study_plan 按章节登记任务，记录各自的 task_id、选定原件和简短计划。调用 study_worker 时传入要派发的 task_ids。"
-            "并行度由你根据章节数量、工作量和依赖关系决定：互不依赖的章节可以在同一次 study_worker 调用中派出多名原生子代理，"
-            "每批最多 8 名；同章有先后依赖的任务按顺序派发。不要把全书摘题压给一名子代理。"
-            "按来源分派摘题。两者都要摘时，先处理教材再处理习题集。教材用 kind=questions，PDF 习题集先用 study_workbook 分别核对其原书章号、习题和答案页及同名教材章节，"
-            "再以 kind=workbook 逐章登记，每个原书章只由一名子代理处理。按章名归档，绝不因章号相同强行匹配。"
-            "有歧义时向用户确认目标章节，其他已明确的章节继续执行。续跑先比对原件题号清单，只补缺项。"
-            "按来源报告实际覆盖，不能以已有题数、样本量或题库看起来够用为由跳过。"
-            "查看既有成果时才走只读查询；生成请求应实际执行。需要选择时仅澄清实质歧义。"
-            "已经明确请求的生成操作可以直接派发。以工具报告的保存结果为准。操作台生成的重点名词会自动出现在知识点页的名词解释栏，"
-            "查看既有名词用 read_chapter_glossary。"
-            "精讲、名词和摘题默认直接读原件。课件拼版 PDF 在登记 study_plan 时自动拆成一页一张。旧版 .ppt/.doc 自动转换，"
-            "成功后直接派发，用户也可单独要求 execute_convert_office。"
-            "用户明确要求入库或重建索引时可直接执行旧入库能力：课件和普通资料用 execute_ingest_courseware，"
-            "教材和考试资料用 execute_ingest_books。批量预估、启动、进度、取消和重试走相应工具；"
-            "一次入库全部待处理的普通资料用 execute_ingest_pending。执行前以预估和当前入库设置为准。"
-            "明确给出本机绝对文件或文件夹路径时用 execute_import_path。优先用已上传的附件和当前资料清单。"
-            "不要调用旧摘题、课件总结和名词筛选程序。")
-    return INSTRUCTIONS + QUESTION_INSTRUCTIONS + ("\npropose 工具只创建待确认操作。用户说重做、重跑或重新整理课件知识点时，先用 read_courseware_options 核对课件，再用"
-                           " propose_redo_courseware。不得删除已有知识点或改走教材章节整理。")
+        timetable_prompt = prompt_settings.render("timetable", TIMETABLE_PROMPT,
+                                                   credential_rule=TIMETABLE_CREDENTIAL_RULE)
+        return prompt_settings.render("console_active", DESK_PROMPT, base=CONSOLE_BASE,
+                                      max_workers=max_workers, timetable=timetable_prompt)
+    return CONSOLE_BASE
 
 
 def runtime_key():
-    # SDK always uses the official endpoint, so prefer the official credential chain.
+    key = config.value_of("CONSOLE_API_KEY")
+    if key:
+        return key
+    endpoint = config.console_base_url(config.value_of("CONSOLE_BASE_URL"))
+    if endpoint != config.CONSOLE_OFFICIAL_BASE_URL:
+        return ""
     try:
         load_default = config._HOOKS.get("orig_load_api_key") or chat.load_api_key
         return load_default()
@@ -105,12 +119,48 @@ def runtime_key():
 def runtime_ready():
     if not shutil.which("node") or not (RUNTIME / "node_modules/@deepseek-ai/dsh/lib/bin.js").is_file():
         return "本机还没有安装 DeepSeek Harness 运行时。"
-    try:
-        if runtime_key():
-            return ""
-    except (RuntimeError, OSError, ValueError):
-        pass
-    return "请先在设置中配置 DeepSeek API 密钥。"
+    with config._SETTINGS_LOCK:
+        try:
+            endpoint = config.console_base_url(config.value_of("CONSOLE_BASE_URL"))
+        except ValueError as exc:
+            return str(exc)
+        try:
+            if runtime_key():
+                return ""
+        except (RuntimeError, OSError, ValueError):
+            pass
+    if endpoint != config.CONSOLE_OFFICIAL_BASE_URL:
+        return "请在设置的「操作台」中填写自定义端点的 API 密钥。"
+    return "请在设置的「操作台」中配置 DeepSeek API 密钥。"
+
+
+def _runtime_options(*, desk, coach):
+    value = config.value_of
+    effort = value("CONSOLE_REASONING_EFFORT")
+    if effort == "auto":
+        effort = "max" if desk or coach else None
+    context = value("CONSOLE_CONTEXT_WINDOW")
+    max_tokens = value("CONSOLE_MAX_TOKENS") or (config.CONSOLE_DEFAULT_MAX_TOKENS if desk or coach else 4096)
+    # Reserve input capacity as the configured context shrinks.
+    headroom = min(65_536, context // 8)
+    max_tokens = min(max_tokens, context - headroom - max(32_768, context // 4))
+    worker_effort = value("CONSOLE_SUBAGENT_REASONING_EFFORT")
+    return {
+        "model": value("CONSOLE_MODEL"),
+        "reasoningEffort": effort,
+        "maxTokens": max_tokens,
+        "contextWindow": context,
+        "compactionHeadroom": headroom,
+        "compactionThreshold": value("CONSOLE_COMPACTION_PERCENT") / 100,
+        "maxWorkers": value("CONSOLE_MAX_SUBAGENTS"),
+        "workerModel": value("CONSOLE_SUBAGENT_MODEL"),
+        "workerEffort": effort if worker_effort == "inherit" else worker_effort,
+        "maxParallelTools": value("CONSOLE_MAX_PARALLEL_TOOL_CALLS"),
+        "modelBudgetMs": value("CONSOLE_TIMEOUT_SECONDS") * 1000 or None,
+        "startupBudgetMs": value("CONSOLE_STARTUP_TIMEOUT_SECONDS") * 1000,
+        "toolTimeoutMs": value("CONSOLE_TOOL_TIMEOUT_SECONDS") * 1000,
+        "streamIdleTimeoutMs": value("CONSOLE_STREAM_IDLE_TIMEOUT_SECONDS") * 1000,
+    }
 
 
 def browser_request(handler, *, post=False):
@@ -268,14 +318,22 @@ class Console:
         with self.lock:
             return {"ready": not reason, "reason": reason, **self._snapshot(self._thread(subject, thread_id), since)}
 
-    def start(self, subject, values, url, *, coach=None, save_coach=None, ingest_textbook=None, document_versions=None):
-        reason = runtime_ready()
-        if reason:
-            raise ValueError(reason)
+    def start(self, subject, values, url, *, coach=None, save_coach=None, ingest_textbook=None, document_versions=None,
+              fail_coach=None):
         raw = values.get("prompt")
         if not isinstance(raw, str) or not raw.strip():
             raise ValueError("请输入要发送的指令。")
-        prompt = catalog.redact(raw)
+        desk = not coach and study_coach.enabled() and save_coach is not None
+        with config._SETTINGS_LOCK:
+            reason = runtime_ready()
+            if reason:
+                raise ValueError(reason)
+            endpoint = config.console_base_url(config.value_of("CONSOLE_BASE_URL"))
+            key = runtime_key()
+            if not key:
+                raise ValueError("请在设置的「操作台」中配置 DeepSeek API 密钥。")
+            options = _runtime_options(desk=desk, coach=coach)
+        prompt = catalog.redact(raw.replace(key, "[已隐藏凭据]"))
         with self.lock:
             if self.active is not None:
                 raise ValueError("已有一条操作台指令正在处理。")
@@ -296,13 +354,19 @@ class Console:
                     "token": secrets.token_urlsafe(32), "stop": threading.Event(), "runtime_input": SimpleQueue()}
             if coach:
                 turn["coach"] = coach
-            elif study_coach.enabled() and save_coach is not None:
+                if getattr(coach, "purpose", None) == "review_selftest":
+                    # Keep the course association after the private coach is discarded.
+                    turn["review_course_id"] = coach.course["id"]
+                if fail_coach is not None:
+                    turn["fail_coach"] = fail_coach
+            elif desk:
                 turn.update(desk=True, save_coach=save_coach, ingest_textbook=ingest_textbook,
                             attachments=values.get("attachments", []), plans={}, workers={}, completed_scopes={},
-                            document_versions=document_versions or {})
+                            document_versions=document_versions or {}, max_workers=options["maxWorkers"])
             thread["turns"] = [*thread["turns"][-19:], turn]
             self.active = (thread, turn)
-            worker = threading.Thread(target=self._run, args=(subject, turn, history, url, save_coach), daemon=True)
+            worker = threading.Thread(target=self._run, args=(subject, turn, history, url, endpoint, key, options, save_coach),
+                                      daemon=True)
             worker.start()
             return self._snapshot(thread)
 
@@ -310,18 +374,32 @@ class Console:
         active = self.active
         return bool(active and (active[1].get("coach") or active[1].get("desk")))
 
-    def _run(self, subject, turn, history, url, save_coach=None):
+    def clear_review_threads(self, subject, course_id):
+        if not isinstance(course_id, str) or not course_id:
+            raise ValueError("请选择要清除自测记录的课件。")
+        with self.lock:
+            for thread_id, thread in list(self.threads.items()):
+                if thread["subject"] != subject:
+                    continue
+                turns = [turn for turn in thread["turns"] if turn.get("review_course_id") != course_id]
+                if len(turns) == len(thread["turns"]):
+                    continue
+                if turns:
+                    thread["turns"] = turns
+                else:
+                    del self.threads[thread_id]
+
+    def _run(self, subject, turn, history, url, endpoint, key, options, save_coach=None):
         kind, answer, error = "failed", "", ""
+        coach = turn.get("coach")
+        private_review = getattr(coach, "purpose", None) == "review_selftest"
         try:
-            key = runtime_key()
-            if not key:
-                raise RuntimeError("Missing DeepSeek credential")
             allowed_env = {"path", "systemroot", "windir", "temp", "tmp", "pathext", "comspec",
                            "node_extra_ca_certs", "http_proxy", "https_proxy", "no_proxy"}
             env = {k: v for k, v in os.environ.items() if k.lower() in allowed_env}
-            coach = turn.get("coach")
-            env.update(DEEPSEEK_API_KEY=key, STUDY_CONSOLE_MCP_URL=url,
-                       STUDY_CONSOLE_MCP_TOKEN=turn["token"], DSH_SYSTEM_PROMPT=coach.prompt() if coach else console_instructions(),
+            env.update(DEEPSEEK_API_KEY=key, STUDY_CONSOLE_BASE_URL=endpoint, STUDY_CONSOLE_MCP_URL=url,
+                       STUDY_CONSOLE_MCP_TOKEN=turn["token"],
+                       DSH_SYSTEM_PROMPT=coach.prompt() if coach else console_instructions(options["maxWorkers"]),
                        DSH_TELEMETRY_DISABLED="1")
             with tempfile.TemporaryDirectory(prefix="study-dsh-") as home:
                 env.update(HOME=home, USERPROFILE=home, DSH_HOME=home)
@@ -335,8 +413,10 @@ class Console:
                     task += "\n本轮用户指令：\n" + turn["prompt"]
                     if turn.get("attachments"):
                         task += "\n本轮用户明确上传的资料（相对路径含分类）：" + json.dumps(turn["attachments"], ensure_ascii=False)
-                    settings = {"prompt": turn["prompt"] if coach else task, "model": "deepseek-flash" if turn.get("desk") else MODEL,
-                                "coach": bool(coach), "desk": bool(turn.get("desk"))}
+                    settings = {**options, "prompt": turn["prompt"] if coach else task,
+                                "desk": bool(turn.get("desk"))}
+                    if private_review:
+                        settings["reviewSelftest"] = True
                     process.stdin.write(json.dumps(settings, ensure_ascii=False) + "\n")
                     process.stdin.flush()
                     finished = threading.Event()
@@ -365,6 +445,8 @@ class Console:
                         reason = result.get("kind")
                         answer = str(result.get("answer") or "").replace(key, "[已隐藏凭据]")
                         answer = catalog.redact(answer.replace(turn["token"], "[已隐藏会话令牌]"))
+                        if private_review:
+                            answer = ""
                         if (coach and coach.finished) or (not coach and reason == "completed"):
                             saving = False
                             with self.lock:
@@ -375,8 +457,8 @@ class Console:
                             if saving:
                                 try:
                                     saved = save_coach(coach)
-                                    answer = saved + ("\n\n" + answer if reason == "completed" else "")
-                                except (OSError, ValueError, RuntimeError) as exc:
+                                    answer = saved + ("\n\n" + answer if answer and reason == "completed" else "")
+                                except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
                                     error, answer = catalog.redact(str(exc))[:500], ""
                             if not error:
                                 kind = "done"
@@ -391,7 +473,8 @@ class Console:
                             if coach:
                                 error += "本次成果尚未提交。"
                         elif reason == "completed" and coach:
-                            error = "DeepSeek 已结束，但未确认讲义或其他成果完整。本次成果未保存。"
+                            error = ("操作台返回的自测成果未通过完整性校验，可以重试。" if private_review
+                                     else "DeepSeek 已结束，但未确认讲义或其他成果完整。本次成果未保存。")
                         else:
                             diagnostic = str(result.get("diagnostic") or answer or reason or "运行时提前退出")
                             diagnostic = catalog.redact(diagnostic.replace(key, "[已隐藏凭据]")
@@ -420,14 +503,23 @@ class Console:
         except (OSError, ValueError, RuntimeError) as exc:
             error = "DeepSeek Harness 启动失败（" + type(exc).__name__ + "）。"
         finally:
+            stopped = turn["stop"].is_set()
+            callback = turn.pop("fail_coach", None)
+            if callback and (stopped or kind != "done"):
+                try:
+                    callback("操作台任务已停止，可以重试。" if stopped else error or "操作台未能完成本次任务，可以重试。")
+                except (ValueError, OSError, RuntimeError, sqlite3.Error):
+                    LOG.exception("未能写入专属操作台任务的失败状态")
             with self.lock:
-                if turn["stop"].is_set():
+                if stopped:
                     kind, answer, error = "stopped", "", ""
                 turn.update(status=kind, answer=answer, error=error, token="")
                 _changed(turn)
                 turn.pop("plans", None)
                 turn.pop("workers", None)
                 turn.pop("runtime_input", None)
+                if private_review:
+                    turn.pop("coach", None)
                 for item in turn["actions"]:
                     if item["status"] == "pending":
                         if item["kind"] == "question":
@@ -551,6 +643,9 @@ class Console:
             if action == "begin":
                 if turn.get("direct_running") or turn.get("subject_changed"):
                     raise ValueError("当前指令正在执行看板操作或已切换学科。")
+                max_workers = turn.get("max_workers", config.CONSOLE_DEFAULT_MAX_SUBAGENTS)
+                if len(workers) >= max_workers:
+                    raise ValueError(f"本轮最多同时派发 {max_workers} 名子代理。")
                 task_id = values.get("task_id")
                 if not isinstance(task_id, str) or task_id not in turn["plans"]:
                     raise ValueError("未找到待派发的任务，请使用 study_plan 返回的 task_id。")
@@ -639,9 +734,10 @@ class Console:
         if method == "initialize":
             supported = ("2025-11-25", "2025-06-18", "2025-03-26")
             version = params.get("protocolVersion")
+            max_workers = turn.get("max_workers", config.CONSOLE_DEFAULT_MAX_SUBAGENTS)
             result = {"protocolVersion": version if version in supported else supported[0],
                       "serverInfo": {"name": "study-desk", "version": "1.0.0"},
-                      "capabilities": {"tools": {}}, "instructions": coach.prompt() if coach else console_instructions()}
+                      "capabilities": {"tools": {}}, "instructions": coach.prompt() if coach else console_instructions(max_workers)}
         elif method == "ping":
             result = {}
         elif method == "tools/list":
@@ -750,7 +846,8 @@ class Console:
             if not coach:
                 raise ValueError("本任务只处理教材分章入库。")
         if coach:
-            if name == "coach_locate_questions" and args.get("source") not in coach.question_indexes:
+            if (name == "coach_locate_questions" and getattr(coach, "purpose", None) != "review_selftest"
+                    and args.get("source") not in coach.question_indexes):
                 label = plan["label"] if turn.get("desk") else coach.title
                 self._activity(turn, label + " · 正在定位题目和答案页")
             with coach.lock, closing(db.connect(coach.db_path)) as conn:
@@ -759,6 +856,14 @@ class Console:
                 activity = (f"读取 {result['name']} · {args['start']} 起" if name == "coach_read" else
                             f"累计通过核对 {result['total_staged']} 条")
                 self._activity(turn, (plan["label"] + " · " if turn.get("desk") else "") + activity)
+            elif name == "coach_save_exam_answers":
+                activity = f"已核对 {result['accepted']} 道拟答题 · 还有 {result['remaining']} 道待处理"
+                self._activity(turn, (plan["label"] + " · " if turn.get("desk") else "") + activity)
+            elif name == "coach_save_exam_tags":
+                activity = f"已核对 {result['accepted']} 道题的考点标签 · 还有 {result['remaining']} 道待处理"
+                self._activity(turn, (plan["label"] + " · " if turn.get("desk") else "") + activity)
+            elif name == "review_stage":
+                self._activity(turn, f"自测已提交 {result['covered']} 条，还剩 {result['remaining']} 条")
             return result
         if name == "open_page":
             target = args.get("target")

@@ -5,7 +5,7 @@ import hashlib
 import json
 import threading
 
-from . import agent_bridge, chat, config, kp_build
+from . import agent_bridge, chat, config, kp_build, prompt_settings
 from .pipeline_runtime import context as runtime_context
 
 _LOCK = threading.Lock()
@@ -52,6 +52,9 @@ def _settings(ctx):
 def settings_info(ctx=None):
     ctx = ctx or runtime_context.make_context("knowledge_links")
     settings = _settings(ctx)
+    prompt_revision = prompt_settings.revision("knowledge_links", "")
+    if prompt_revision:
+        settings["prompt_revision"] = prompt_revision
     signature = hashlib.sha256(json.dumps(settings, sort_keys=True, ensure_ascii=False)
                                .encode("utf-8")).hexdigest()
     return {"model": settings["model"], "thinking": settings["thinking"],
@@ -116,7 +119,7 @@ def analyze(data, payload, *, run_context=None):
     prompt = json.dumps(material, ensure_ascii=False)
     with agent_bridge.pipeline_scope("knowledge_links"):
         response = chat.chat_once(
-            [{"role": "system", "content": _SYSTEM}, {"role": "user", "content": prompt}],
+            [{"role": "system", "content": prompt_settings.get("knowledge_links", _SYSTEM)}, {"role": "user", "content": prompt}],
             model=ctx.model, max_tokens=int(ctx.max_tokens or 0),
             thinking=bool(ctx.thinking), reasoning_effort=ctx.reasoning_effort,
             api_base=ctx.api_base, api_key=config.pipeline_key("kp") or None,

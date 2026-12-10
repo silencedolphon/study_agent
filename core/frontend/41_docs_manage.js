@@ -448,10 +448,8 @@ async function openDoc(id){
     ${d.document.warnings && d.document.warnings!=='[]'
       ? `<div class="small" style="color:var(--warn);margin-bottom:10px">⚠ ${
           esc(JSON.parse(d.document.warnings).join('；'))}</div>` : ''}
-    <div class="row" style="margin-bottom:10px"><button class="ghost" id="doc-share-children">查看子文件 / 导出分享包</button></div>
     <table><thead><tr><th>章节</th><th>出处</th><th>块数</th><th>字数</th></tr>
     </thead><tbody>${o}</tbody></table>`);
-  $('#doc-share-children').onclick = () => openShareExport(id, d.document.title || d.document.path);
 
 }
 

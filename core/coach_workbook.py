@@ -5,7 +5,7 @@ import json
 import re
 import unicodedata
 
-from core import coach_question_audit, coach_question_pages, db, question_bank, question_bank_repair
+from core import coach_answer_span, coach_question_audit, coach_question_pages, db, question_bank, question_bank_repair
 
 TYPES = {"single_choice": "choice", "multiple_choice": "choice", "matching": "choice", "comparison": "choice",
          "terminology": "definition", "fill_blank": "blank", "true_false": "judgment",
@@ -140,9 +140,14 @@ def save(task, conn):
             if prior is not None:
                 private = ("id", "chapter", "manual_chapter", "_manual_tag")
                 replacement = {**{k: v for k, v in prior.items() if k not in private}, **item}
-                if not item.get("answer") and prior.get("answer") and prior.get("coach_answer_refs"):
-                    for field in ("answer", "coach_answer_refs", "coach_answer_figures"):
-                        replacement[field] = prior.get(field, [])
+                if (coach_answer_span.preserve_verified_answer(prior, item)
+                        or not item.get("answer") and prior.get("answer") and prior.get("coach_answer_refs")):
+                    for field in coach_answer_span.ANSWER_FIELDS:
+                        if field in prior:
+                            replacement[field] = prior[field]
+                    previous_status = (prior.get("coach_workbook") or {}).get("answer_status", "found")
+                    replacement["answer_status"] = previous_status
+                    replacement["coach_workbook"] = {**replacement["coach_workbook"], "answer_status": previous_status}
                 chapter = prior["chapter"] if prior["manual_chapter"] else task.chapter
                 for duplicate in same:
                     old_answer = duplicate.get("answer")

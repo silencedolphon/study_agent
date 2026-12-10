@@ -1,7 +1,5 @@
-# Copyright (c) 2026 潜声海豚 <2227663973@qq.com>. All rights reserved.
-# 本源码为著作权人私有作品（proprietary）：仅供经书面授权的测试使用；
-# 未经著作权人许可，不得复制、分发、公开、发布或用于任何商业用途。
-# Unauthorized copying, distribution or publication is strictly prohibited.
+# Copyright (c) 2026 潜声海豚
+# SPDX-License-Identifier: MIT
 # File-ID: SA-15-7cc306f6   (project study_agent; keep this line)
 """批量入库的**并发执行器**：多份课件同时跑入库管线。
 
@@ -684,34 +682,6 @@ def _run_one(bid: str, task: dict) -> None:
         ingest_cost = float(figs.get("cost_cny") or 0.0) + float(detail.get("outline_cost") or 0.0)
         task["cost_cny"] = round(ingest_cost, 4)
         task["reason"] = detail.get("reason") or ""
-        if batch.get("auto_kp") and st in ("added", "updated", "skipped", "partial"):
-            from . import ingest_knowledge
-            # ingest_paths 的 progress.end() 会将任务标为 done；联动整理尚未结束。
-            task.update(status="running", stage="整理课件知识点", note="准备整理", percent=5)
-            def on_kp_event(event):
-                if event.get("stage"):
-                    task["stage"] = "知识点 · " + str(event["stage"])
-                if event.get("note"):
-                    task["note"] = str(event["note"])
-                if event.get("done") is not None and event.get("total"):
-                    task["percent"] = min(99, int(100 * int(event["done"]) / int(event["total"])))
-                if event.get("ev") == "end":
-                    task["kp_cost_cny"] = float(event.get("cost_cny") or 0.0)
-                    task["cost_cny"] = round(ingest_cost + task["kp_cost_cny"], 4)
-            kp = ingest_knowledge.run(conn, detail, db_path=batch["db_path"],
-                                      log_dir=batch["log_dir"], on_event=on_kp_event)
-            task["kp_status"] = kp["status"]
-            task["kp_reason"] = kp.get("reason", "")
-            if kp.get("warning"):
-                task["warnings"].append(kp["warning"])
-            task["cost_cny"] = round(ingest_cost + float(kp.get("cost_cny") or task.get("kp_cost_cny") or 0.0), 4)
-            if kp["status"] == "failed":
-                task["status"] = "failed"
-                task["error"] = ("课件提取有提示，知识点整理失败：" if st == "partial" else
-                                 "入库已完成，知识点整理失败：") + task["kp_reason"]
-                return
-            if kp["status"] == "done":
-                task["reason"] = "课件已入库，知识点已整理"
         if st in ("added", "updated", "partial"):
             task["status"] = "done"
             task["percent"] = 100

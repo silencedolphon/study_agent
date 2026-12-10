@@ -5,7 +5,7 @@ description: 按原 timetable-pipeline CLI 流程获取或导出教务课表，�
 
 # 教务课表抓取
 
-依据原 timetable-pipeline 项目 `CONTRACT.md` 的调用契约与
+依据本机配置的 timetable-pipeline 项目中 `CONTRACT.md` 的调用契约与
 `PROMPTS.md` 的「总控」「导出 HAR」「排错」「结果校验」流程。
 
 1. 首次使用先调用 `timetable_cli_info`，以本机 CLI 的帮助和学校清单为准。学校或学期不明确时用 `ask_user_question` 收集。学校 id 取自清单，演示配置只用于样例。

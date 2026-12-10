@@ -1,0 +1,10 @@
+# This profile exposes the review skill and the attempt-scoped MCP tools only.
+- id: tool-ask-user
+  disabled: true
+- insert:
+    - id: skills
+      name: '@deepseek-ai/dsh-skill'
+    - id: tool-skill
+      name: '@deepseek-ai/dsh-tool-skill'
+    - id: course-review-selftest
+      name: REVIEW_SKILL_MODULE

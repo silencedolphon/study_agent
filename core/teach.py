@@ -1,7 +1,5 @@
-# Copyright (c) 2026 潜声海豚 <2227663973@qq.com>. All rights reserved.
-# 本源码为著作权人私有作品，适用项目根目录 LICENSE（专有许可）。
-# 允许个人安装与使用；禁止反向工程、修改、再分发、商业使用及声称原创。
-# 本软件不含源码，按「现状」提供；详见 NOTICE.txt。     
+# Copyright (c) 2026 潜声海豚
+# SPDX-License-Identifier: MIT
 # File-ID: SA-93-c0093tch   (project study_agent; keep this line)
 """教材挂载后端（卡 C-0093）：知识点 → 教材原文；教材按需单页渲染。
 
@@ -80,7 +78,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import config
+from . import config, prompt_settings
 from .pipeline_runtime import context as runtime_context
 
 # ---------------- 常量 ----------------
@@ -92,6 +90,7 @@ TEACH_PAGE_DIRNAME = "teach_pages"
 # （实测 1240x1753、每页 0.4~1.1 MB；110 是 910x1285、0.26~0.7 MB）。
 TEACH_DPI = 150
 TEACH_DPI_MIN, TEACH_DPI_MAX = 72, 300
+TEXTBOOK_CITATION_MAX_PAGES = 50
 # 缓存文件数上限：教材最长 452 页（150 DPI 下每页 0.4~4.4 MB，多数 ~1 MB），
 # 520 = 整本都能缓存、再留一点余量；超过就按 mtime 从旧到新删。
 # ⚠ 最坏情况这个目录会占 ~0.5 GB（整本都被翻过一遍）——这是有意为之：
@@ -251,6 +250,42 @@ def resolve_textbook_pdf(conn: sqlite3.Connection, doc_id) -> tuple[Path, dict]:
         raise TeachError(
             f"教材源文件不在了：{real}（可能被移动或删除；重新入库即可恢复）", 404)
     return real, info
+
+
+def resolve_citation_pages(conn: sqlite3.Connection, doc_id, start, end, numbering):
+    """Resolve a numeric textbook citation to one-based PDF positions."""
+    if numbering not in ("printed", "pdf"):
+        raise TeachError("请选择印刷页或 PDF 物理页。", 400)
+    try:
+        first = int(start)
+        last = int(end) if end is not None else first
+    except (ValueError, TypeError):
+        raise TeachError("教材页码必须是整数。", 400) from None
+    if not 1 <= first <= last:
+        raise TeachError("教材起止页码无效。", 400)
+    if last - first + 1 > TEXTBOOK_CITATION_MAX_PAGES:
+        raise TeachError(f"一次最多预览 {TEXTBOOK_CITATION_MAX_PAGES} 页教材。", 400)
+
+    path, info = resolve_textbook_pdf(conn, doc_id)
+    import pymupdf
+    try:
+        with pymupdf.open(str(path)) as pdf:
+            if numbering == "pdf":
+                if last > pdf.page_count:
+                    raise TeachError(f"PDF 物理页越界：本教材共 {pdf.page_count} 页。", 400)
+                pages = [{"label": page, "page": page} for page in range(first, last + 1)]
+            else:
+                if not pdf.get_page_labels():
+                    raise TeachError("该教材 PDF 没有印刷页码标签，无法定位所引页。", 404)
+                pages = []
+                for label in range(first, last + 1):
+                    positions = pdf.get_page_numbers(str(label), only_one=False)
+                    if len(positions) != 1:
+                        raise TeachError(f"无法在教材中唯一定位印刷页 {label}。", 404)
+                    pages.append({"label": label, "page": positions[0] + 1})
+    except (RuntimeError, OSError):
+        raise TeachError("无法读取教材 PDF 的页码。", 422) from None
+    return {"title": info.get("title") or path.stem, "pages": pages}
 
 
 # ---------------- 按需单页渲染（PyMuPDF，零模型调用） ----------------
@@ -1383,7 +1418,7 @@ def teach_prompt_file(path=None) -> Path:
     root = config.ROOT / "logs" / "knowledge" / name
     if root.exists():
         return root
-    return config.BUNDLE_ROOT / "logs" / "knowledge" / name
+    return config.BUNDLE_ROOT / "core" / "prompts" / name
 
 
 def _load_prompts(path=None) -> dict:
@@ -1409,7 +1444,8 @@ def _load_prompts(path=None) -> dict:
     out.update({"path": str(p), "sha256": hashlib.sha256(blob).hexdigest(),
                 "chars": sum(len(out[k]) for k in
                              ("map_sys", "map_user", "supp_sys", "supp_user"))})
-    return out
+    keys = ("map_sys", "map_user", "supp_sys", "supp_user")
+    return prompt_settings.apply_blocks("teach", out, keys) if path is None else out
 
 
 # ---------------------------------------------------------------- 配置 / 记账

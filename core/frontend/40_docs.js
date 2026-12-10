@@ -57,9 +57,6 @@ async function viewDocs(){
       <td class="ds-actions"><details class="row-actions"><summary aria-label="更多资料操作" title="更多操作">⋯</summary><div class="row-actions-menu">
         ${coachMode ? '' : `<button class="ghost" onclick="reindexOne(${d.id})"
           title="按文件内容重新整理">重新入库</button>`}
-        <button class="ghost" onclick="openShareExport(${d.id},
-          ${JSON.stringify(d.title||d.path).replace(/"/g,'&quot;')})"
-          title="把这份资料打成分享包">导出分享包</button>
         <button class="ghost" onclick="renameDocTitle(${d.id},
           ${JSON.stringify(d.title||'').replace(/"/g,'&quot;')})"
           title="更改看板上显示的标题">修改标题</button>
@@ -163,18 +160,6 @@ async function viewDocs(){
           </div></details>
       </div>`}
 
-      <!-- 方式二：导入分享包（卡 C-0080）。刻意放在卡片末尾：不动上面任何一段
-           既有布局与文案，只往下接一节。 -->
-      <details class="docs-extra"><summary>导入分享包</summary><div class="docs-extra-body">
-      <div class="sub">一键导入课件或教材分享包，包含的切块、预习与知识点会一起导入。</div>
-      <div class="row" style="margin-top:8px">
-        <input id="sh-zip" placeholder="分享包完整路径，如 D:\\下载\\第一讲-share.zip"
-          style="flex:1;min-width:260px">
-        <button class="act" id="sh-open">查看并导入</button>
-        <button class="act" id="sh-direct">一键导入当前学科</button>
-        <button class="ghost" id="sh-pick">选择本机分享包</button>
-      </div>
-      </div></details>
     </div>
     ${coachMode?'':`<details class="docs-batch" ${BATCH.id?'open':''}><summary>批量选择文件入库</summary>${batchCard(pendingFiles)}</details>`}
 
@@ -198,7 +183,6 @@ async function viewDocs(){
         : `<div class="empty">「${DOCS_TABS[DOCS_TAB]}」还没有已入库的资料。</div>`}
     </div>
     ${orphanNote}`;
-  bindShareImport();
   bindDropzone(pageSubject);
   if (!coachMode) bindBatch(pendingFiles);
   document.querySelectorAll('[data-coach-book]').forEach(button=>button.onclick=()=>
@@ -230,20 +214,6 @@ async function deleteSelectedRawFiles(){
     toast(`已删除 ${result.deleted} 个文件`);
     await go('docs');
   } catch(e){ toast('批量删除失败：' + e.message); }
-}
-
-function bindShareImport(){
-  const shOpen = $('#sh-open');
-  if (shOpen) shOpen.onclick = () => {
-    const z = $('#sh-zip').value.trim();
-    if (!z) return toast('请先填写分享包路径，或点「从 share\\ 目录选一个」');
-    openShareImport(z);
-  };
-  const shPick = $('#sh-pick');
-  if (shPick) shPick.onclick = () => sharePickFromDir();
-  const shDirect = $('#sh-direct');
-  if (shDirect) shDirect.onclick = () => shareImportDirect($('#sh-zip').value.trim());
-
 }
 
 // ---------------- 资料上传 ----------------

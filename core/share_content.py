@@ -38,6 +38,11 @@ LOCATIONS = {
     "textbook_point": {"module": "知识点", "slot": "教材总结"},
     "preview": {"module": "教材预习", "slot": "章节预习"},
     "sections": {"module": "教材预习", "slot": "章节目录"},
+    "coach_lecture_point": {"module": "知识点", "slot": "课件精讲"},
+    "coach_memory": {"module": "知识点", "slot": "记忆清单"},
+    "coach_terms": {"module": "知识点", "slot": "重点名词"},
+    "coach_exam": {"module": "知识点", "slot": "考点聚焦"},
+    "coach_selftest": {"module": "复习", "slot": "章节自测"},
 }
 
 ARTIFACTS = {
@@ -163,6 +168,22 @@ def original_file(doc, root, raw_dir):
         if legacy.is_file() and "已自动转换" in str(doc.get("warnings") or ""):
             return legacy
     return candidate if candidate.is_file() else None
+
+
+def raw_destination(raw_dir, relative):
+    if not isinstance(relative, str):
+        raise ValueError("原资料相对路径无效")
+    parts = relative.split("/")
+    if any(not part or part in {".", ".."} or part != part.rstrip(" .")
+           or re.search(r'[<>:"\\|?*\x00-\x1f]', part)
+           or re.match(r"^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)", part, re.I)
+           for part in parts):
+        raise ValueError("原资料相对路径无效")
+    raw = Path(raw_dir).resolve()
+    dest = raw.joinpath(*parts)
+    if not dest.resolve().is_relative_to(raw):
+        raise ValueError("原资料路径超出目标学科")
+    return dest
 
 
 def source_for_db(doc_id, db_path):
@@ -315,6 +336,8 @@ def pending_for_target(conn, doc):
 
 
 def inventory(conn, doc, log_dir, invalid=None):
+    from . import share_coach
+
     records, artifacts = [], {}
     if doc.get("role") == "courseware":
         chapter = existing_chapter(conn, doc, log_dir)
@@ -378,6 +401,7 @@ def inventory(conn, doc, log_dir, invalid=None):
                     if refs is not None:
                         record["related_refs"] = refs
                 records.append(record)
+    records.extend(share_coach.inventory(conn, doc))
     if doc.get("role") == "textbook":
         records.extend(dependent_terms(conn, doc, log_dir))
     if has_table(conn, "share_unclassified"):
@@ -394,11 +418,19 @@ def inventory(conn, doc, log_dir, invalid=None):
 
 
 def public(records):
-    return [{k: row[k] for k in ("id", "kind", "title", "source", "location", "artifact", "count", "unclassified", "reason", "roots") if k in row}
+    return [{k: row[k] for k in ("id", "kind", "title", "source", "location", "artifact", "count", "unclassified", "reason", "roots", "point_id") if k in row}
             for row in records]
 
 
-def select(records, artifacts, selected):
+def selected_point_outline(points, title):
+    nodes = [{"id": str(item["id"]), "name": str(item.get("name") or item["id"]),
+              "kp_ids": [str(item["id"])], "pages": list(item.get("pages") or [])}
+             for item in points if isinstance(item, dict) and item.get("id")]
+    return {"root": {"id": "shared-points", "name": str(title or "分享知识点"), "children": nodes},
+            "n_nodes": 1 + len(nodes), "n_leaves": len(nodes)}
+
+
+def select(records, artifacts, selected, *, scoped=False):
     if selected is None:
         return records, artifacts
     if not isinstance(selected, list) or not all(isinstance(item, str) for item in selected):
@@ -406,7 +438,7 @@ def select(records, artifacts, selected):
     ids = set(selected)
     if ids - {item["id"] for item in records}:
         raise ValueError("子文件清单已变化，请重新打开导出预览")
-    if len(ids) == len(records):
+    if len(ids) == len(records) and not scoped:
         return records, artifacts
     result = [dict(item) for item in records if item["id"] in ids]
     indexes = defaultdict(list)
@@ -436,6 +468,20 @@ def select(records, artifacts, selected):
             obj.pop("parts", None)
             obj.pop("segments", None)
             obj.pop("merge_decisions", None)
+        if scoped and not any(not row.get("field") for row in entries):
+            allowed = fields | {"meta", "source_tag", "title", "doc_id", "chapter", "chapter_name",
+                                 "version", "status", "generated_at", "source_card", "portable_signature"}
+            obj = {key: value for key, value in obj.items() if key in allowed}
+            obj["share_partial"] = True
+            filtered[suffix] = obj
+            meta = obj.get("meta") if isinstance(obj.get("meta"), dict) else {}
+            if "meta" in obj:
+                obj["meta"] = {key: meta[key] for key in ("doc_id", "title", "deck", "pipeline_version", "source_card",
+                                                          "source_tag", "terms_override") if key in meta}
+            if pattern == "-末级知识点总结.json":
+                points = obj["knowledge_points"]
+                obj["structure"] = selected_point_outline(points, meta.get("deck") or meta.get("title"))
+                obj.setdefault("meta", {})["kp_total"] = len(points)
     return result, filtered
 
 
@@ -473,6 +519,35 @@ def clear_hold(conn, doc, record):
     if has_table(conn, "share_unclassified"):
         conn.execute("DELETE FROM share_unclassified WHERE doc_id=? AND source_hash=? AND source_id=?",
                      (doc["id"], doc["content_hash"], record["id"]))
+
+
+def matching_chunk(conn, reference):
+    hits = conn.execute("SELECT c.id,c.text FROM chunks c JOIN documents d ON d.id=c.doc_id "
+                        "WHERE d.content_hash=? AND c.ord=? AND c.source_ref IS ?",
+                        (reference["source"], reference["ord"], reference["ref"]))
+    matches = [hit["id"] for hit in hits if db.sha256_text(hit["text"]) == reference["text_hash"]]
+    return matches[0] if len(matches) == 1 else None
+
+
+def restore_point_reference(conn, kp_id, reference):
+    chunk_id = matching_chunk(conn, reference)
+    if chunk_id is None:
+        return False
+    conn.execute("INSERT OR IGNORE INTO kp_sources(kp_id,chunk_id,note) VALUES(?,?,?)",
+                 (kp_id, chunk_id, reference["note"]))
+    conn.execute("UPDATE knowledge_points SET had_sources=1 WHERE id=?", (kp_id,))
+    return True
+
+
+def reroute_point_references(conn, source_hash):
+    if not has_table(conn, "share_saved_point_sources"):
+        return
+    pending = conn.execute("SELECT kp_id,reference FROM share_saved_point_sources "
+                           "WHERE json_extract(reference,'$.source')=?", (source_hash,)).fetchall()
+    for row in pending:
+        if restore_point_reference(conn, row["kp_id"], json.loads(row["reference"])):
+            conn.execute("DELETE FROM share_saved_point_sources WHERE kp_id=? AND reference=?",
+                         (row["kp_id"], row["reference"]))
 
 
 def report(outcomes):

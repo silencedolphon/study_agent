@@ -1,7 +1,5 @@
-# Copyright (c) 2026 潜声海豚 <2227663973@qq.com>. All rights reserved.
-# 本源码为著作权人私有作品（proprietary）：仅供经书面授权的测试使用；
-# 未经著作权人许可，不得复制、分发、公开、发布或用于任何商业用途。
-# Unauthorized copying, distribution or publication is strictly prohibited.
+# Copyright (c) 2026 潜声海豚
+# SPDX-License-Identifier: MIT
 # File-ID: SA-08-9f8540be   (project study_agent; keep this line)
 """整章语境下的图片理解。
 
@@ -40,7 +38,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import config, db
+from . import config, db, prompt_settings
 from .pipeline_runtime import context as runtime_context
 from .pipeline_runtime import model_http
 
@@ -1128,8 +1126,11 @@ def ingest_document_figures(conn, doc_id: int, path: Path, kind: str = "",
         textless = not (ctx.title or "").strip() and not (ctx.body or "").strip()
         cached_body = (row or {}).get("description") or ""
         cache_ok = len(cached_body.strip()) >= 30 or (not textless and is_no_info(cached_body))
+        prompt_id = "figure_zero_text" if textless else "figure_style"
+        prompt_version = prompt_settings.revision(prompt_id, VISUAL_CACHE_VERSION)
         vkey = visual_cache_key(
             ctx, ihash, thinking=(bool(run_ctx.thinking) if run_ctx is not None else thinking),
+            prompt_version=prompt_version,
             model=(str(run_ctx.model) if run_ctx is not None else ""),
             api_base=(str(run_ctx.api_base) if run_ctx is not None else ""),
             reasoning_effort=(str(run_ctx.reasoning_effort) if run_ctx is not None else ""),
@@ -1139,7 +1140,8 @@ def ingest_document_figures(conn, doc_id: int, path: Path, kind: str = "",
         if (row and row["image_hash"] == ihash and cache_ok
                 and not (textless and is_no_info(cached_body))
                 and not _no_info_needs_retry(cached_body)
-                and vstate != "mismatch"):
+                and (vstate == "match" or
+                     vstate == "legacy" and prompt_version == VISUAL_CACHE_VERSION)):
             plan.append({"page": p, "kind": "reuse", "img": img, "ctx": ctx,
                          "ihash": ihash,
                          "title": row.get("page_title") or ctx.title,
@@ -2189,25 +2191,9 @@ def _http_post_unthrottled(url: str, payload: dict, key: str, timeout: int = 300
 
 
 def load_deepseek_key() -> str | None:
-    r"""DeepSeek key 从 DSH 凭据读取，不在项目里重复存放。
-
-    卡 C-0071：原来这里写死了作者本机的绝对路径
-    （`C:\Users\<作者>\.dsh\.credentials.yaml`）。改成**通用的家目录位置**，
-    与 `core/chat.py::CRED_PATHS` 用同一套规矩。本机行为逐字不变
-    （`Path.home()` 就是那个目录、同一个文件），别人机器上不再探测无关路径。
-    """
+    """Use only the key explicitly configured for this installation."""
     import os
-    v = config.pipeline_key("ingest") or os.environ.get("DEEPSEEK_API_KEY")
-    if v:
-        return v
-    for cred in (Path.home() / ".dsh" / ".credentials.yaml",):
-        if not cred.exists():
-            continue
-        m = re.search(r"DEEPSEEK_API_KEY\s*:\s*['\"]?(sk-[A-Za-z0-9_\-\.]{8,})",
-                      cred.read_text(encoding="utf-8", errors="replace"))
-        if m:
-            return m.group(1)
-    return None
+    return config.pipeline_key("ingest") or os.environ.get("DEEPSEEK_API_KEY") or None
 
 
 def vision_api_key(run_context=None) -> str | None:
@@ -2628,10 +2614,12 @@ def describe_page(img_path: Path, ctx: PageContext,
 
     b64 = base64.b64encode(img_path.read_bytes()).decode()
     if zero_text:
-        prompt = (f"{ZERO_TEXT_SYSTEM_PROMPT}\n{ctx.to_prompt()}\n"
+        instructions = prompt_settings.get("figure_zero_text", ZERO_TEXT_SYSTEM_PROMPT)
+        prompt = (f"{instructions}\n{ctx.to_prompt()}\n"
                   f"{ZERO_TEXT_OUTPUT_FORMAT}")
     else:
-        prompt = (f"{SYSTEM_STYLE_PROMPT}\n{NO_INFO_HINT}\n"
+        instructions = prompt_settings.get("figure_style", SYSTEM_STYLE_PROMPT)
+        prompt = (f"{instructions}\n{NO_INFO_HINT}\n"
                   f"{ctx.to_prompt()}\n{OUTPUT_FORMAT}")
     if extra_hint:
         prompt = f"{prompt}\n{extra_hint}"

@@ -201,7 +201,7 @@ def _load_lectures(conn):
         doc_id = row["document_id"]
         seen = set()
         for section in json.loads(row["payload"]):
-            if section.get("section_kind") in ("terms","exam") or not section.get("body", "").strip():
+            if section.get("section_kind") in ("terms", "exam", "memory") or not section.get("body", "").strip():
                 continue
             point_id = study_coach.point_id(section)
             if point_id in seen:

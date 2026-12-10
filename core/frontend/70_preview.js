@@ -40,18 +40,17 @@ async function chapterQuestionsManage(mode){
     };
   } catch(e) { toast('无法读取题目：' + e.message); }
 }
-function textbookBatchChoose(mode){
-  const state = mode === 'preview' ? PV : BOOKKP;
-  const chapters = state.chapters || [];
+function textbookBatchChoose(){
+  const chapters = PV.chapters || [];
   if (!chapters.length) return toast('请先选择有章节的教材');
-  modal(`<h2>${mode === 'preview' ? '批量预习' : '批量整理教材知识点'}</h2>
+  modal(`<h2>批量预习</h2>
     <p>选择章节。已有完整产物会复用，未完成部分继续整理。</p>
     <div style="max-height:45vh;overflow:auto">${chapters.map(c =>
       `<label style="display:block;padding:4px"><input type="checkbox" class="tb-batch-ch" value="${Number(c.no)}" checked> 第${Number(c.no)}章 ${esc(c.name || '')}</label>`).join('')}</div>
     <p><button class="ghost" onclick="document.querySelectorAll('.tb-batch-ch').forEach(x=>x.checked=true)">全选</button>
     <button class="ghost" onclick="document.querySelectorAll('.tb-batch-ch').forEach(x=>x.checked=false)">全不选</button></p>
-    <button class="act" onclick="textbookBatchPlan('${mode}')">估算并继续</button>
-    <button class="ghost" onclick="textbookBatchDelete('${mode}')">删除所选产物</button>
+    <button class="act" onclick="textbookBatchPlan()">估算并继续</button>
+    <button class="ghost" onclick="textbookBatchDelete('preview')">删除所选产物</button>
     <button class="ghost" onclick="closeModal()">取消</button>`);
 }
 function textbookBatchSelection(){
@@ -64,24 +63,20 @@ function textbookBatchDelete(mode){
   closeModal();
   batchDeleteTextbookArtifacts(mode, docId, chapters);
 }
-async function textbookBatchPlan(mode){
-  const chapters = textbookBatchSelection(), docId = mode === 'preview' ? PV.docId : BOOKKP.docId;
+async function textbookBatchPlan(){
+  const chapters = textbookBatchSelection(), docId = PV.docId;
   if (!chapters.length) return toast('请先选择章节');
   try {
     const plan = await api('/api/textbook-batch/plan', {method:'POST', headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({mode, doc_id:docId, chapters})});
+      body:JSON.stringify({mode:'preview', doc_id:docId, chapters})});
     if (!plan || !plan.ok || !plan.token) throw new Error((plan && plan.error) || '估算未完成');
-    let previewCalls = 0, bookCalls = 0, cost = 0, input = 0;
-    for (const item of plan.items){
-      const e = item.estimate;
-      if (mode === 'preview'){
-        previewCalls += e.skip_would_happen ? 0 : Number(e.calls || 0);
-        cost += e.skip_would_happen ? 0 : Number(e.cost_cny_max || 0);
-        bookCalls += Number((e.textbook_kp || {}).calls || 0);
-        input += Number((e.textbook_kp || {}).estimated_input_tokens || 0);
-      } else { bookCalls += Number(e.calls || 0); input += Number(e.estimated_input_tokens || 0); }
+    let calls = 0, cost = 0;
+    for (const {estimate} of plan.items){
+      if (estimate.skip_would_happen) continue;
+      calls += Number(estimate.calls || 0);
+      cost += Number(estimate.cost_cny_max || 0);
     }
-    const msg = `共 ${chapters.length} 章，按顺序处理。预计预习 ${previewCalls} 次，教材知识点 ${bookCalls} 次；教材总结输入约 ${input} tokens。预习估算约 ¥${cost.toFixed(4)}，教材总结费用另计，最终按实际调用及服务商价格结算。已有完整结果会复用；内容或设置变化时该章会停止并提示重新估算。`;
+    const msg = `共 ${chapters.length} 章，预计调用 ${calls} 次，预估 ¥${cost.toFixed(4)}。已有完整结果会复用，费用按实际用量结算。`;
     closeModal();
     if (!await confirmBox('确认批量处理？', msg)) return;
     const started = await api('/api/textbook-batch/start', {method:'POST', headers:{'Content-Type':'application/json'},
@@ -133,14 +128,6 @@ async function viewPreview(){
   PV.loading = true;
   await pvLoadOptions();
   textbookBatchWatch();
-  if (!PV.bookRetry){
-    try {
-      const b = await api('/api/textbook-kp/progress');
-      if (b.active && Number(b.doc_id) === Number(PV.docId))
-        PV.bookRetry = {docId:Number(b.doc_id), chapter:Number(b.chapter)};
-    } catch(e) { /* 进度不可用不影响阅读 */ }
-  }
-  if (PV.bookRetry) pvBookWatch();
   PV.loading = false;
   // 窗口尺寸变化时重渲染一次，保证窄屏单栏/宽屏两栏切换正确（用 matchMedia，
   // 它比 resize 事件更可靠：headless 截图工具可能在页面加载后才改视口）
@@ -153,7 +140,7 @@ async function viewPreview(){
   // 若后台已经有预习任务在跑（例如刚刷新页面），把进度条接回来
   try {
     const p = await api('/api/preview/progress');
-    if (p && (p.active || p.linked)){
+    if (p && p.active){
       PV.prog = p;
       if (p.active) pvWatchProgress();
       else pvRender();
@@ -198,7 +185,6 @@ async function pvLoadChapters(){
     PV.err = '';
     PV.title = d.title || (PV.docs.find(t => t.doc_id === PV.docId) || {}).title || '';
     PV.chapters = d.chapters || [];
-    PV.autoTextbook = !!d.auto_textbook_kp;
     if (d.enabled) PV.enabled = d.enabled;
     // 默认选中：第一章有产物的章 + 它的第一节；没有产物就停在第一章的章级空态
     let ch = PV.chapters[0];
@@ -244,9 +230,7 @@ function pvRender(){
   const art = PV.arts[pvKeyOf(PV.sel.ch)];
   const banner = (PV.enabled && PV.enabled.enabled === false) ? `
     <div class="pv-banner">
-      <div><b>🔒 预习功能未开启</b>
-        <div class="pv-banner-hint">${em(humanize(PV.enabled.hint || '可在「设置中心 → AI 预习总结」里打开。'))}</div></div>
-      <button class="act" onclick="PVTOSET()">去设置开启</button>
+      <div><b>预习功能当前已关闭</b></div>
     </div>` : '';
   const sel = PV.docs.length > 1
     ? `<select id="pv-doc">${PV.docs.map(t => `<option value="${t.doc_id}"${t.doc_id === PV.docId ? ' selected' : ''}>${esc(t.title)}（${t.n_chapters || 0} 章）</option>`).join('')}</select>`
@@ -258,13 +242,12 @@ function pvRender(){
       <div><h2>📖 预习</h2>
         <div class="pdesc">选择章节，查看预习重点与自测题。</div></div>
       <div class="pv-tools">${sel}
-        <button class="ghost" onclick="textbookBatchChoose('preview')">批量预习</button>
+        <button class="ghost" onclick="textbookBatchChoose()">批量预习</button>
         <button class="ghost" onclick="chapterQuestionsManage('preview')">管理本章题目</button>
         <button class="ghost" onclick="pvReload()" title="重新读取章节与产物状态">刷新</button></div>
     </div>
     ${banner}
     <div id="pv-progress"></div>
-    ${PV.bookRetryMessage ? `<div class="small muted">${esc(PV.bookRetryMessage)}</div>` : ''}
     <div id="textbook-batch-progress-preview"></div>
     ${PV.err ? `<div class="empty">${esc(PV.err)}<br>
       <span class="small">请先在「资料」页重新导入教材。</span></div>` : ''}
@@ -285,12 +268,6 @@ function pvChapHtml(ch){
   const b = pvBadge(ch);
   const p = ch.preview || {};
   const book = ch.textbook_summary || {};
-  const progress = PV.prog || {};
-  const matchingRun = Number(progress.doc_id) === Number(PV.docId) &&
-    parseInt(String(progress.chapter || '').replace(/[^0-9]/g, ''), 10) === Number(ch.no);
-  const bookFailed = matchingRun && progress.linked && !progress.active &&
-    !['done', 'skipped'].includes(progress.book_status || '');
-  const bookError = bookFailed ? (progress.book_error || progress.error || '教材总结未完成') : '';
   const selCls = (ch.no === PV.sel.ch) ? ' on' : '';
   let body = '';
   if (open){
@@ -324,15 +301,12 @@ function pvChapHtml(ch){
       <span class="pv-ch-title">第${ch.no}章 ${esc(ch.name || '')}</span>
       <span class="pv-ch-meta">${esc(pvPageLabel(ch))}${ch.n_sections ? ' · ' + ch.n_sections + ' 小节' : ''}</span>
       <span class="pv-badge ${b.cls}">${b.text}</span>
-      <span class="pv-badge">${book.pending ? '教材总结待续' : (book.exists ? '教材总结已整理' : '教材总结未整理')}</span>
-      ${bookError ? `<span class="small" style="color:var(--bad)">教材总结未完成：${esc(bookError)}</span>` : ''}
       <span class="pv-ch-act">
+        ${book.exists ? `<button class="ghost" data-pvact="book" data-ch="${ch.no}">查看教材总结</button>` : ''}
         ${p.status === 'failed'
           ? `<button class="act" data-pvact="regen" data-ch="${ch.no}">重新预习（上次失败）</button>`
           : (p.exists
               ? `<button class="ghost" data-pvact="view" data-ch="${ch.no}">查看预习</button>
-                 ${book.exists ? `<button class="ghost" data-pvact="book" data-ch="${ch.no}">查看教材总结</button>` : ''}
-                 ${(!book.exists || book.pending || bookFailed) ? `<button class="ghost" data-pvact="book-retry" data-ch="${ch.no}" ${PV.busy[ch.no] ? 'disabled' : ''}>补齐教材总结</button>` : ''}
                  <button class="ghost" data-pvact="regen" data-ch="${ch.no}">重新预习</button>`
               : `<button class="act" data-pvact="gen" data-ch="${ch.no}"
                    ${PV.busy[ch.no] || (PV.prog && PV.prog.active) ? 'disabled' : ''}>
@@ -546,66 +520,10 @@ function pvBind(){
       await pvStart(chNo, false);
     } else if (act === 'book'){
       openTextbookReview(PV.docId, chNo);
-    } else if (act === 'book-retry'){
-      await pvBookRetry(chNo);
     } else if (act === 'regen'){
       await pvStart(chNo, true);
     }
   };
-}
-
-// 只补教材总结：绝不经过预习管线，旧预习提示词变化也不会触发重算。
-async function pvBookRetry(chNo){
-  if (PV.busy[chNo]) return;
-  const docId = PV.docId, subject = PV.subject;
-  PV.busy[chNo] = true;
-  pvRender();
-  try {
-    const query = '?doc_id=' + encodeURIComponent(docId) + '&chapter=' + encodeURIComponent(chNo) + '&force=0';
-    const est = await api('/api/textbook-kp/estimate' + query);
-    if (!est || est.ok === false || !est.signature) throw new Error((est && est.error) || '估算未完成');
-    const cap = Number(est.estimated_output_cap || 0);
-    const ok = await confirmBox('补齐教材知识点？',
-      `只整理本章教材知识点，不重新预习。预计 ${Number(est.calls || 0)} 次模型调用，输入约 ${Number(est.estimated_input_tokens || 0)} tokens；` +
-      (cap > 0 ? `输出上限 ${cap} tokens。` : '输出不限额。') +
-      (est.terms_enabled ? ' 未发现已有名词解释，将按教材提取重点名词。' :
-        ` 已跳过教材名词提取：${est.terms_reason || '已存在名词解释'}。`) +
-      '费用按实际调用和服务商价格结算。');
-    if (!ok) return;
-    if (docId !== PV.docId || subject !== PV.subject || subject !== SUBJ.cur) throw new Error('教材或学科已变化，请重新选择');
-    const r = await api('/api/textbook-kp/start', {method:'POST', headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({doc_id:docId, chapter:chNo, force:false, signature:est.signature,
-        max_calls:Number(est.calls || 0), max_output_tokens:cap, confirmed:true,
-        terms_enabled:!!est.terms_enabled, expected_subject:subject})});
-    if (!r || !r.started) throw new Error((r && r.error) || '教材总结未启动');
-    PV.prog = null;
-    PV.bookRetry = {docId, chapter:chNo};
-    toast('已开始补齐教材知识点');
-    pvBookWatch();
-  } catch(e){ toast('无法补齐教材总结：' + e.message); }
-  finally { PV.busy[chNo] = false; pvRender(); }
-}
-
-async function pvBookWatch(){
-  if (!PV.bookRetry || PV.bookRetryTimer) return;
-  try {
-    const p = await api('/api/textbook-kp/progress');
-    const run = PV.bookRetry;
-    if (Number(p.doc_id) !== Number(run.docId) || Number(p.chapter) !== Number(run.chapter)) {
-      PV.bookRetry = null; toast('教材总结进度已改变，请查看教材知识点页'); return;
-    }
-    const label = p.active ? `教材总结进行中 ${p.done || 0}/${p.total || 0} 段` :
-      (p.status === 'done' ? '教材总结已完成' : '教材总结未完成：' + (p.error || p.status || '未知原因'));
-    PV.bookRetryMessage = `第${run.chapter}章 · ${label}`;
-    pvRender();
-    if (p.active && document.querySelector('.pv-wrap')) {
-      PV.bookRetryTimer = setTimeout(() => { PV.bookRetryTimer = null; pvBookWatch(); }, 1500);
-    } else if (!p.active) {
-      PV.bookRetry = null;
-      toast(label);
-      if (PV.docId === run.docId && document.querySelector('.pv-wrap')) await pvLoadChapters();
-    }
-  } catch(e){ PV.bookRetry = null; toast('读取教材总结进度失败：' + e.message); }
 }
 
 // 生成：先 estimate（dry-run，0 调用 0 写盘）→ 确认框（先看钱）→ 启动 → 轮询进度
@@ -625,15 +543,9 @@ async function pvStart(chNo, force){
     const cost = reusePreview ? 0 : Number(est.cost_cny_max != null ? est.cost_cny_max : (est.est_cost_cny || 0));
     const pages = Number(est.n_pages || est.pages || 0);
     const costTxt = reusePreview ? '¥0（复用已有预习）' : (cost > 0 ? ('约 ¥' + cost.toFixed(4)) : '无法估算（按实际计）');
-    const book = est.textbook_kp || {};
     const lines = [
       '预计 ' + calls + ' 次调用｜成本上界 ' + costTxt + '｜章 ' + (pages ? (pages + ' 页') : '若干页'),
       '模型：' + (est.model || '默认配置') + (est.page_label ? '｜' + est.page_label : ''),
-      est.auto_textbook_kp ? ('还将并行整理教材知识点：预计 ' + Number(book.calls || 0) +
-        ' 次调用，输入约 ' + Number(book.estimated_input_tokens || 0) +
-        ' tokens，费用另计；最终按实际输入、输出和模型价格结算（现有完整总结会复用）。' +
-        (book.terms_enabled ? ' 本章未发现名词解释，将同时按教材提取重点名词。' :
-          (book.terms_reason ? ' 名词提取已跳过：' + book.terms_reason + '。' : ''))) : '',
       force ? '⚠ 这一章已有产物：重新预习会覆盖（旧产物会先备份）。' : '',
       est.skip_would_happen ? '产物与材料都没变，后端可能直接跳过（0 调用、0 花费）。' : '',
       '确认后才开始调用外接大模型。'
@@ -642,18 +554,13 @@ async function pvStart(chNo, force){
     if (!ok) return;
     const r = await api('/api/preview/start', {
       method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({doc_id: PV.docId, chapter: chNo, force: !!force,
-        auto_textbook_kp: !!est.auto_textbook_kp, book_signature: book.signature || '',
-        book_max_calls: Number(book.calls || 0),
-        book_max_output_tokens: Number(book.estimated_output_cap || 0),
-        book_terms_enabled: !!book.terms_enabled})});
+      body: JSON.stringify({doc_id: PV.docId, chapter: chNo, force: !!force})});
     if (!r.started){
       toast('没能开始：' + (r.error || '未知原因'));
       if (r.hint) toast(r.hint);
       return;
     }
-    toast(r.companion_error ? '预习已开始；教材总结未启动：' + r.companion_error
-      : (est.auto_textbook_kp ? '已开始预习和教材知识点整理…' : '已开始预习…'));
+    toast('已开始预习…');
     pvWatchProgress();
   } catch(e){
     toast('启动失败：' + e.message);
@@ -684,12 +591,8 @@ function pvWatchProgress(){
       if (!p || !p.active){
         clearInterval(PV.timer); PV.timer = null;
         const done = p && p.status === 'done';
-        if (done) toast(p.linked ? '预习和教材知识点整理均已完成' : '预习完成：' + (p.chapter || '') + '已生成');
-        else if (p && p.status === 'failed'){
-          const prefix = p.linked && ['done','skipped'].includes(p.preview_status)
-            ? '预习已完成，教材知识点整理未完成：' : '预习或教材知识点整理未完成：';
-          toast(prefix + (p.error || '未知原因'));
-        }
+        if (done) toast('预习完成：' + (p.chapter || '') + '已生成');
+        else if (p && p.status === 'failed') toast('预习未完成：' + (p.error || '未知原因'));
         // 刷新章节状态，并自动选中刚生成的章
         await pvLoadChapters();
         const lastCh = parseInt(String(p && p.chapter || '').replace(/[^0-9]/g, ''), 10);
@@ -717,10 +620,6 @@ async function pvReload(){
   PV.arts = {};
   await pvLoadOptions();
   toast('已刷新章节与产物状态');
-}
-function PVTOSET(){
-  SET_TAB = 'preview';
-  openSettings();
 }
 
 

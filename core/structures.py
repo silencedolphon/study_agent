@@ -1,6 +1,5 @@
-# Copyright (c) 2026 潜声海豚 <2227663973@qq.com>. All rights reserved.
-# 本源码为著作权人私有作品，适用项目根目录 LICENSE（专有许可）。
-# 允许个人安装与使用；禁止反向工程、修改、再分发、商业使用及声称原创。
+# Copyright (c) 2026 潜声海豚
+# SPDX-License-Identifier: MIT
 """化学结构式 / 矢量页补全：PPTX XML 零 AI 扫描 + 选择性结构页识图（默认 dry-run）。
 
 ## 这个模块解决什么问题（背景）
@@ -68,7 +67,7 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import config, figures
+from . import config, figures, prompt_settings
 from .pipeline_runtime import context as runtime_context
 
 # ---------------------------------------------------------------- 常量
@@ -775,7 +774,7 @@ def prompt_file(path: Path | str | None = None) -> Path:
     root = Path(config.ROOT) / "logs" / "knowledge" / name
     if root.exists():
         return root
-    return Path(config.BUNDLE_ROOT) / "logs" / "knowledge" / name
+    return Path(config.BUNDLE_ROOT) / "core" / "prompts" / name
 
 
 def _grab_block(md: str, tag: str, path: Path) -> str:
@@ -797,8 +796,9 @@ def load_prompt(path: Path | str | None = None) -> dict:
     md = blob.decode("utf-8", "replace")
     sys_p = _grab_block(md, PROMPT_TAG_SYS, p)
     user_p = _grab_block(md, PROMPT_TAG_USER, p)
-    return {"sys": sys_p, "user": user_p, "sha256": hashlib.sha256(blob).hexdigest(),
-            "path": str(p), "chars": len(sys_p) + len(user_p)}
+    result = {"sys": sys_p, "user": user_p, "sha256": hashlib.sha256(blob).hexdigest(),
+              "path": str(p), "chars": len(sys_p) + len(user_p)}
+    return prompt_settings.apply_blocks("structures", result, ("sys", "user")) if path is None else result
 
 
 def build_user_prompt(template: str, *, deck_title: str, page: int,

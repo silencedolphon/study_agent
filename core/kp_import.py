@@ -1,6 +1,5 @@
-# Copyright (c) 2026 潜声海豚 <2227663973@qq.com>. All rights reserved.
-# 本源码为著作权人私有作品，适用项目根目录 LICENSE（专有许可）。
-# 允许个人安装与使用；禁止反向工程、修改、再分发、商业使用及声称原创。
+# Copyright (c) 2026 潜声海豚
+# SPDX-License-Identifier: MIT
 # File-ID: SA-KP-IMPORT-20261018   (project study_agent; keep this line)
 r"""整理产物 → 知识点表导入（M0-3 逻辑内核，M0-6b 看板入口复用）。
 

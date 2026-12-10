@@ -1,4 +1,5 @@
-# Copyright (c) 2026 潜声海豚 <2227663973@qq.com>. All rights reserved.
+# Copyright (c) 2026 潜声海豚
+# SPDX-License-Identifier: MIT
 # File-ID: SA-LAB-KP-VECTOR-01
 """Knowledge-point-only vector index.
 
@@ -320,3 +321,4 @@ def search_many(queries: list[str], *, top_k: int = 1,
         return results
     finally:
         conn.close()
+

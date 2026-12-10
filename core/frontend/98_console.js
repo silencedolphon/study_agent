@@ -313,8 +313,15 @@ async function viewConsole(){
         safeFocus(table);
         return;
       }
-      const docs = {materials:'', upload:'#im-sub', share:'#sh-zip', data_delete:'#raw-delete-selected', bank:'', bank_clear:'#qb-clear-questions'};
-      const terms = {term_import:'#term-import', term_edit:'#term-add', knowledge_links:'#mm-doc'};
+      if (target === 'share'){
+        await go('overview');
+        const share = $('#overview-share');
+        share?.scrollIntoView({block:'center'});
+        safeFocus(share);
+        return;
+      }
+      const docs = {materials:'', upload:'#im-sub', data_delete:'#raw-delete-selected', bank:'', bank_clear:'#qb-clear-questions'};
+      const terms = {term_edit:'#term-add', knowledge_links:'#mm-doc'};
       if (Object.hasOwn(docs, target) || Object.hasOwn(terms, target)){
         const isDocs = Object.hasOwn(docs, target);
         if (isDocs) DOCS_TAB = ['bank', 'bank_clear'].includes(target) ? 'bank' : 'main';

@@ -373,21 +373,11 @@ function normalizeBareFormulaText(source) {
   }
   return out + source.slice(last);
 }
-function normalizeBareFormulaMarkdown(source) {
-  const lines = String(source ?? '').split('\n');
-  let inFence = false, inBracketMath = false;
-  const codeFence = /^\s*(`{3,}|~{3,})/;
-  const protectedInline = /(`+[\s\S]*?\1|\\\[[\s\S]*?\\\]|\\\([\s\S]*?\\\)|\$\$[\s\S]*?\$\$|\$(?:\\.|[^$])*?\$|\[[^\]]*\]\(https?:\/\/[^)]*\)|https?:\/\/\S+)/g;
+function normalizeBareFormulaLines(source) {
+  const lines = source.split('\n');
   const outLines = [];
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    if (codeFence.test(line)) { inFence = !inFence; outLines.push(line); continue; }
-    if (inFence) { outLines.push(line); continue; }
-    if (inBracketMath) {
-      if (line.includes('\\]')) inBracketMath = false;
-      outLines.push(line); continue;
-    }
-    if (line.includes('\\[') && !line.includes('\\]')) { inBracketMath = true; outLines.push(line); continue; }
     if (i + 1 < lines.length) {
       const top = /^([dD][A-Z][A-Za-z0-9]{0,12})$/.exec(normalizeMathAlphabet(line).text.trim());
       const bottom = /^dt[ \t]*=[ \t]*([A-Za-z0-9α-ωΑ-Ω()+*/^−×·=., \t-]+)$/.exec(normalizeMathAlphabet(lines[i + 1]).text.trim());
@@ -397,20 +387,30 @@ function normalizeBareFormulaMarkdown(source) {
         continue;
       }
     }
-    protectedInline.lastIndex = 0;
-    let out = '', last = 0, m;
-    while ((m = protectedInline.exec(line))) {
-      out += normalizeBareFormulaText(line.slice(last, m.index)) + m[0];
-      last = m.index + m[0].length;
-    }
-    outLines.push(out + normalizeBareFormulaText(line.slice(last)));
+    outLines.push(normalizeBareFormulaText(line));
   }
   return outLines.join('\n');
 }
+
+// Parse Markdown blocks first so displayed equations and code blocks are
+// already separate tokens. Only normalize legacy formulas in prose.
+STUDY_MD.core.ruler.before('inline', 'study_legacy_formulas', state => {
+  const protectedInline = /(?<!`)(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)|\\\[[\s\S]*?\\\]|\\\([\s\S]*?\\\)|\$\$(?:\\.|[^$])*?\$\$|(?<!\\)\$(?:\\.|[^$\n])*?\$|\[[^\]]*\]\(https?:\/\/[^)]*\)|https?:\/\/\S+/g;
+  for (const token of state.tokens) {
+    if (token.type !== 'inline') continue;
+    const source = token.content;
+    let out = '', last = 0;
+    for (const match of source.matchAll(protectedInline)) {
+      out += normalizeBareFormulaLines(source.slice(last, match.index)) + match[0];
+      last = match.index + match[0].length;
+    }
+    token.content = out + normalizeBareFormulaLines(source.slice(last));
+  }
+});
 function mdToHtml(src){
-  return '<div class="markdown-body">' + STUDY_MD.render(normalizeBareFormulaMarkdown(src)) + '</div>';
+  return '<div class="markdown-body">' + STUDY_MD.render(String(src ?? '')) + '</div>';
 }
-function mdInline(src){ return STUDY_MD.renderInline(normalizeBareFormulaMarkdown(src)); }
+function mdInline(src){ return STUDY_MD.renderInline(String(src ?? '')); }
 
 // 把 [1] [2][3] 变成可点击的引用角标
 function linkCites(html){
@@ -638,7 +638,7 @@ function evPopClose(){
 }
 
 function evPopEsc(e){
-  if (e.key !== 'Escape' || document.querySelector('.modal.on')) return;
+  if (e.key !== 'Escape' || document.querySelector('.modal.on, dialog[open]')) return;
   evPopClose();
 }
 
@@ -653,7 +653,7 @@ function evPopScroll(e){
   // task-36：切回后的恢复期（快照恢复 + 滚动位置重试）不能被
   // window.scroll 误关，否则表现为"闪一下然后消失"。
   if (Date.now() < (UI_PERSIST.holdUntil || 0)) return;
-  if (document.querySelector('.modal.on')) return;
+  if (document.querySelector('.modal.on, dialog[open]')) return;
   if (EVPOP && e && e.target && EVPOP.contains(e.target)) return;
   evPopClose();
 }

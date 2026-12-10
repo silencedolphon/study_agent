@@ -26,5 +26,5 @@
           Authorization: !!js "'Bearer ' + process.env.STUDY_CONSOLE_MCP_TOKEN"
         startupTimeoutMs: 25000
         # run.mjs loads the local MCP adapter that treats zero as no deadline.
-        toolCallTimeoutMs: 0
+        toolCallTimeoutMs: !!js Number(process.env.STUDY_CONSOLE_TOOL_TIMEOUT_MS)
         failOnStartupError: true

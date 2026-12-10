@@ -21,7 +21,8 @@ async function viewOverview(){
   if (!subject || SUBJ.cur !== subject) return;
   if (!d || d._overviewError){
     $('#view').innerHTML = `<div class="empty">总览读取失败：${esc(d && d._overviewError || '数据暂不可用')}<br>
-      <button class="ghost" onclick="go('overview')">重新读取</button></div>`;
+      <button class="ghost" onclick="go('overview')">重新读取</button></div>${shareOverviewMarkup()}`;
+    bindShareOverview(subject);
     return;
   }
 
@@ -138,6 +139,7 @@ async function viewOverview(){
       ${summaryCard('笔记', d.notes || 0, '最近记录可在下方打开', 'notes')}
     </div>
     <section class="card ov-panel" id="overview-timetable" tabindex="-1" aria-label="课程表"></section>
+    ${shareOverviewMarkup()}
     <div class="ov-panels">
       ${panel(`今日学习队列 · ${Number(k.due)||0} 项待复习`, 'review', queueHtml)}
       ${panel(coursewareError ? '课件复习与自测' : `课件复习与自测 · ${coursewares.length} 份`, 'review', coursewareHtml)}
@@ -172,6 +174,7 @@ async function viewOverview(){
     b.onclick = () => openNote(b.dataset.overviewNote));
   $('#view').querySelectorAll('[data-overview-book-doc]').forEach(b =>
     b.onclick = () => openTextbookReview(Number(b.dataset.overviewBookDoc), Number(b.dataset.overviewBookChapter)));
+  bindShareOverview(subject);
   await mountTimetable();
 }
 

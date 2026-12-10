@@ -1,7 +1,5 @@
-# Copyright (c) 2026 潜声海豚 <2227663973@qq.com>. All rights reserved.
-# 本源码为著作权人私有作品，适用项目根目录 LICENSE（专有许可）。
-# 允许个人安装与使用；禁止反向工程、修改、再分发、商业使用及声称原创。
-# 本软件不含源码，按「现状」提供；详见 NOTICE.txt。
+# Copyright (c) 2026 潜声海豚
+# SPDX-License-Identifier: MIT
 # File-ID: SA-92-1a7c40e6   (project study_agent; keep this line)
 """预习模块 ②：预习管线（**独立管线**，卡 C-0094）。
 
@@ -63,7 +61,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import config
+from . import config, prompt_settings
 from . import db as db_mod
 from . import kp_build
 from .pipeline_runtime import context as runtime_context
@@ -202,7 +200,7 @@ def prompt_file(path: str | os.PathLike | None = None) -> Path:
     root = config.ROOT / "logs" / "knowledge" / name
     if root.exists():
         return root
-    return config.BUNDLE_ROOT / "logs" / "knowledge" / name
+    return config.BUNDLE_ROOT / "core" / "prompts" / name
 
 
 def sections_out_file(doc_id: int) -> Path:
@@ -217,8 +215,9 @@ def load_preview_prompts(path: str | os.PathLike | None = None) -> dict:
     md = blob.decode("utf-8")
     sys_p = kp_build._grab(md, "PROMPT-PREVIEW-SYS", p)
     user_p = kp_build._grab(md, "PROMPT-PREVIEW-USER", p)
-    return {"sys": sys_p, "user": user_p, "sha256": hashlib.sha256(blob).hexdigest(),
-            "path": str(p), "chars": len(sys_p) + len(user_p)}
+    result = {"sys": sys_p, "user": user_p, "sha256": hashlib.sha256(blob).hexdigest(),
+              "path": str(p), "chars": len(sys_p) + len(user_p)}
+    return prompt_settings.apply_blocks("preview", result, ("sys", "user")) if path is None else result
 
 
 # ---------------------------------------------------------------- 章（零模型成本）
@@ -1348,17 +1347,6 @@ def start_background(doc_id: int, chapter, **kw) -> dict:
         #   并给可操作提示——不是静默什么都不做。
         return {"started": False, "error": "预习功能未开启", "enabled": False,
                 "hint": st["hint"], "switch": st["switch"]}
-    if kp_build.is_running():
-        return {"started": False,
-                "error": "有一个「整理知识点」任务在跑；两者都会长期占用模型调用，"
-                         "请等它结束（或取消）后再做预习"}
-    try:
-        from . import kp_batch
-        if kp_batch.is_running():
-            return {"started": False,
-                    "error": "有一个「批量整理」任务在跑；等它结束（或取消）后再做预习"}
-    except Exception:  # noqa: BLE001
-        pass
     with _PLOCK:
         _PSTATE.update({"running": True, "doc_id": int(doc_id),
                         "chapter": "第%d章" % int(_norm_chapter_arg(chapter).get("no") or 0)

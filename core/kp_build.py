@@ -1,8 +1,6 @@
 # -*- coding: utf-8 -*-
-# Copyright (c) 2026 潜声海豚 <2227663973@qq.com>. All rights reserved.
-# 本源码为著作权人私有作品（proprietary）：仅供经书面授权的测试使用；
-# 未经著作权人许可，不得复制、分发、公开、发布或用于任何商业用途。
-# Unauthorized copying, distribution or publication is strictly prohibited.
+# Copyright (c) 2026 潜声海豚
+# SPDX-License-Identifier: MIT
 # File-ID: SA-11-560d9719   (project study_agent; keep this line)
 """末级知识点整理管线（卡 C-0035）——看板按钮与命令行共用这一条。
 
@@ -53,7 +51,7 @@ import time
 from concurrent import futures as _cf
 from pathlib import Path
 
-from . import config, outline as outline_mod, progress
+from . import config, outline as outline_mod, progress, prompt_settings
 from .pipeline_runtime import context as runtime_context
 from .pipeline_runtime import state as runtime_state
 # S16 第一步：页面预约/释放抽到 kp_owners；旧名字继续可访问。
@@ -378,7 +376,7 @@ def default_prompt_file() -> Path:
     # 用户把 exe 同级的 `logs/knowledge/` 整份删掉，管线也不至于直接不可用。
     # 源码模式下 `config.BUNDLE_ROOT` 与 `config.ROOT` 是同一个目录，
     # 上面一行已经返回，走不到这里 ⇒ **源码模式行为逐字不变**。
-    return config.BUNDLE_ROOT / "logs" / "knowledge" / _PROMPT_NAME
+    return config.BUNDLE_ROOT / "core" / "prompts" / _PROMPT_NAME
 
 
 # ---------------------------------------------------------------- 提示词
@@ -389,6 +387,7 @@ def prompt_file(path: str | os.PathLike | None = None) -> Path:
 
 
 def _grab(md: str, tag: str, path: Path) -> str:
+    md = md.replace("\r\n", "\n")
     m = re.search(r"<!-- %s-BEGIN -->\s*```text\n(.*?)\n```\s*<!-- %s-END -->"
                   % (tag, tag), md, re.S)
     if not m:
@@ -1941,7 +1940,7 @@ def build_v1(
             user = inv
             try:
                 # C-0111 回填：真值实参序列来自 v1.1 原始字节码
-                # （C:\Users\Lenovo\StudyDashboard.exe_extracted\PYZ.pyz_extracted\core\kp_build.pyc
+                # （StudyDashboard.exe_extracted\PYZ.pyz_extracted\core\kp_build.pyc
                 #  的 build_v1 内 CALL_KW 窗口，逐条 LOAD 对上）：
                 #   LOAD p, render_win, materials, inv, user, prompt, pages, ch, est, log（10 个位置参）
                 #   + KW_NAMES ('own_pages','carry_pages') ⇒ own_pages=own, carry_pages=carry。
@@ -2343,7 +2342,7 @@ def _prompt_path_v2(name: str, path: str | os.PathLike | None = None) -> Path:
     root = config.ROOT / "logs" / "knowledge" / name
     if root.exists():
         return root
-    return config.BUNDLE_ROOT / "logs" / "knowledge" / name
+    return config.BUNDLE_ROOT / "core" / "prompts" / name
 
 
 def default_struct_prompt_file() -> Path:
@@ -2374,10 +2373,11 @@ def _load_md_prompts(path: Path, tags: list, optional: list = ()) -> dict:
 def load_struct_prompts(path: str | os.PathLike | None = None) -> dict:
     """结构生成的四个提示词块（map 的 sys/user + reduce 的 sys/user）。"""
     p = _prompt_path_v2(STRUCT_PROMPT_NAME, path)
-    return _load_md_prompts(p, [("PROMPT-STRUCT-SYS", "sys"),
-                                ("PROMPT-STRUCT-USER", "user"),
-                                ("PROMPT-STRUCT-MERGE-SYS", "merge_sys"),
-                                ("PROMPT-STRUCT-MERGE-USER", "merge_user")])
+    result = _load_md_prompts(p, [("PROMPT-STRUCT-SYS", "sys"),
+                                 ("PROMPT-STRUCT-USER", "user"),
+                                 ("PROMPT-STRUCT-MERGE-SYS", "merge_sys"),
+                                 ("PROMPT-STRUCT-MERGE-USER", "merge_user")])
+    return prompt_settings.apply_blocks("courseware_struct", result, ("sys", "user", "merge_sys", "merge_user")) if path is None else result
 
 
 MATH_FORMAT_INSTRUCTION = r"""
@@ -2393,6 +2393,8 @@ def load_kp_prompts_v2(path):
         ("PROMPT-SYS", "sys"),
         ("PROMPT-USER", "user"),
     ])
+    if path is None:
+        prompt_settings.apply_blocks("courseware_kp", result, ("sys", "user"))
     # 运行时补充全局展示约定，不更改用户自定义提示词文件或原文件哈希。
     result["sys"] += "\n\n" + MATH_FORMAT_INSTRUCTION
     result["chars"] += len(MATH_FORMAT_INSTRUCTION) + 2
@@ -4002,10 +4004,12 @@ def load_terms_prompts(path: str | os.PathLike | None = None) -> dict:
     **一字未改**——摘出前后，筛选的口径与降级行为完全一样。
     """
     p = _prompt_path_v2(TERMS_PROMPT_NAME, path)
-    return _load_md_prompts(p, [("PROMPT-TERMS-EXTRACT-SYS", "extract_sys"),
-                                ("PROMPT-TERMS-EXTRACT-USER", "extract_user"),
-                                ("PROMPT-TERMS-SYS", "terms_sys"),
-                                ("PROMPT-TERMS-USER", "terms_user")])
+    result = _load_md_prompts(p, [("PROMPT-TERMS-EXTRACT-SYS", "extract_sys"),
+                                 ("PROMPT-TERMS-EXTRACT-USER", "extract_user"),
+                                 ("PROMPT-TERMS-SYS", "terms_sys"),
+                                 ("PROMPT-TERMS-USER", "terms_user")])
+    keys = ("extract_sys", "extract_user", "terms_sys", "terms_user")
+    return prompt_settings.apply_blocks("courseware_terms", result, keys) if path is None else result
 
 
 def terms_out_file(doc_id: int, out_path: str | os.PathLike | None = None) -> Path:

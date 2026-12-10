@@ -1,9 +1,5 @@
 const Q_BANK_ALL = 'all-chapters';
 const Q_BANK_VIEW = {subject:'', source:'', chapter:null, kind:null, offset:0, tags:[]};
-const Q_BANK_STATUS = {queued:'排队', running:'摘取中', done:'完成', partial:'部分完成', failed:'失败', waiting:'等待续跑'};
-const Q_BANK_STAGES = {parallel:'并行摘题与摘答案', matching:'AI 配对题目和答案', saved:'已保存', paused:'本章待续跑'};
-const Q_BANK_STEP = {pending:'等待',running:'进行中',done:'完成',failed:'失败'};
-
 function questionBankApi(subject, path='', values={}){
   return api('/api/question-bank' + path + '?' + new URLSearchParams({subject, ...values}));
 }
@@ -24,36 +20,38 @@ async function viewQuestionBank(subject, tabs){
     <div id="qb-type-grid" class="qb-type-grid" role="group" aria-label="题型"></div>
     <div class="row qb-list-heading" hidden>
       <h3 id="qb-list-title"></h3>
-      <button class="ghost" id="qb-tag-build" hidden>生成本章考点</button>
+      <button class="ghost" id="qb-tag-build" hidden>研判本章考点</button>
     </div>
     <div id="qb-exam-tools" class="row" hidden>
       <details id="qb-tag-filter"><summary>考点筛选</summary><div id="qb-tag-options"></div></details>
       <details id="qb-tag-distribution"><summary>考点分布</summary><div id="qb-tag-counts"></div></details>
     </div>
-    <div id="qb-tag-progress" role="status"></div>
     <div id="qb-questions"></div><div id="qb-pages" class="row"></div>
     <details id="qb-management" class="qb-management">
       <summary>摘题与数据管理</summary>
-      <p class="small muted" id="qb-extraction-hint">从已入库的资料摘取原题。</p>
-      <div id="qb-sources"></div><div id="qb-progress" role="status"></div>
+      <p class="small muted">在操作台描述要摘取的章节和资料，由子代理读取原件。</p>
+      <button class="act" type="button" id="qb-coach">打开操作台摘题</button>
       <div class="row" aria-label="题库数据管理">
         <button class="ghost" type="button" id="qb-clear-questions" style="color:var(--bad)">清除摘题数据</button>
         <button class="ghost" type="button" id="qb-clear-exam-tags" style="color:var(--bad)">清除考点数据</button>
       </div>
     </details></div>`;
   const host = $('#question-bank');
-  const sourceHost = $('#qb-sources', host), chapterSelect = $('#qb-chapter', host);
+  const chapterSelect = $('#qb-chapter', host);
   const sourceSelect = $('#qb-browse-source', host), typeGrid = $('#qb-type-grid', host);
-  const progressHost = $('#qb-progress', host), questionsHost = $('#qb-questions', host);
+  const questionsHost = $('#qb-questions', host);
   const pagesHost = $('#qb-pages', host), listTitle = $('#qb-list-title', host);
   const management = $('#qb-management', host);
   const current = () => host.isConnected && SUBJ.cur === subject && CURRENT === 'docs' && DOCS_TAB === 'bank';
   const key = value => value || 'unassigned';
   const selectedChapter = () => Q_BANK_VIEW.chapter && Q_BANK_VIEW.chapter !== Q_BANK_ALL;
   const sourceFilter = () => Q_BANK_VIEW.source ? {source_id:Q_BANK_VIEW.source} : {};
-  const examBuild = $('#qb-tag-build', host), examProgress = $('#qb-tag-progress', host);
-  let examTimer, lastExamStatus = '', displayRequest = 0, catalogRequest = 0, examRefresh = 0;
-  let coachMode = false;
+  const examBuild = $('#qb-tag-build', host);
+  let displayRequest = 0, catalogRequest = 0;
+  $('#qb-coach', host).onclick = () => coachGo('questions', selectedChapter() ? Q_BANK_VIEW.chapter : null);
+  examBuild.onclick = () => {
+    if (selectedChapter()) coachGo('exam', Q_BANK_VIEW.chapter);
+  };
   const clearQuestions = $('#qb-clear-questions', host);
   const clearExamTags = $('#qb-clear-exam-tags', host);
 
@@ -73,20 +71,15 @@ async function viewQuestionBank(subject, tabs){
       if (!await confirmBox(title + '？', message + ' 此操作不可撤销。') || !current()) return;
       await questionBankPost(subject, 'clear', {scope, confirmed:true, expected:counts});
       if (!current()) return;
-      examRefresh++;
-      lastExamStatus = '';
-      examProgress.replaceChildren();
       Q_BANK_VIEW.tags = [];
       if (questions){
         Q_BANK_VIEW.chapter = null;
         Q_BANK_VIEW.source = '';
         Q_BANK_VIEW.kind = null;
-        progressHost.replaceChildren();
         $('#qb-exam-tools', host).hidden = true;
         examBuild.hidden = true;
       }
       await load(false, true);
-      scheduleExam('', 10);
       toast(title + '完成');
     } catch(error){ if (current()) toast(error.message); }
     finally { clearQuestions.disabled = clearExamTags.disabled = false; }
@@ -111,7 +104,6 @@ async function viewQuestionBank(subject, tabs){
       <label>考法短语 <input id="qb-edit-tag" maxlength="10" value="${esc(tag.status === 'done' ? tag.tag : (tag.suggested_tag || ''))}" placeholder="4–10 个字符"></label>
       <p><label><input id="qb-edit-lock" type="checkbox" ${tag.source !== 'manual' || tag.locked ? 'checked' : ''}> 人工锁定</label></p>
       <div class="row"><button class="act" id="qb-edit-save">保存</button>
-        ${tag.locked || coachMode ? '' : `<button class="ghost" id="qb-edit-generate">${tag.status === 'failed' ? '重试' : tag.status === 'done' ? '重新生成' : '生成考点'}</button>`}
         <button class="ghost" id="qb-edit-close">取消</button></div>`);
     $('#qb-edit-close').onclick = closeModal;
     $('#qb-edit-save').onclick = async event => {
@@ -124,11 +116,6 @@ async function viewQuestionBank(subject, tabs){
         await displayQuestions(false, true);
       } catch(error){ toast(error.message); }
       finally { button.disabled = false; }
-    };
-    const generate = $('#qb-edit-generate');
-    if (generate) generate.onclick = () => {
-      closeModal();
-      startExam({id:item.id, force:tag.status === 'done' || tag.status === 'failed'}).catch(error => toast(error.message));
     };
   }
 
@@ -143,49 +130,15 @@ async function viewQuestionBank(subject, tabs){
     if (button) button.onclick = () => tagEditor(item);
   }
 
-  function sourcePieces(parts, item){
-    const captions = {table_crop:'原表',image_crop:'原图',formula_crop:'公式原图',text_crop:'原文裁片'};
-    return (parts || []).map(part => {
-      if (part.type === 'formula_candidate'){
-        const delimiter = part.display ? '$$' : '$';
-        const math = delimiter + part.latex + delimiter;
-        return (part.display ? mdToHtml(math) : mdInline(math)) +
-          (part.label?.display ? ` <span class="small muted">${esc(part.label.display)}</span>` : '');
-      }
-      if (!Object.hasOwn(captions,part.type)){
-        return part.type === 'caption' ? `<div class="small muted">${esc(part.text || '')}</div>` : esc(part.text || '');
-      }
-      const location = part.source?.location || 'PDF 页';
-      const hash = part.asset?.sha256, label = captions[part.type] + ' · ' + location + ' ' + Number(part.source?.page);
-      const grid = part.type === 'table_crop' && Array.isArray(part.grid_candidate) ?
-        '<details><summary>查看识别出的表格候选</summary><div style="overflow:auto"><table>' +
-        part.grid_candidate.map(row => '<tr>' + row.map(cell => `<td>${esc(cell?.text || '')}</td>`).join('') +
-          '</tr>').join('') + '</table></div></details>' : '';
-      if (!/^[0-9a-f]{64}$/.test(hash || '')) return grid || `<div class="small muted">${esc(label)} · 裁片不可用</div>`;
-      const href = '/api/question-bank/crop?' + new URLSearchParams({subject,id:item.id,sha:hash});
-      return `<figure class="qb-source-crop"><a href="${esc(href)}" target="_blank" rel="noopener">
-        <img loading="lazy" src="${esc(href)}" alt="${esc(label + '（裁片缺失时，请查看来源）')}"></a>
-        <figcaption class="small muted">${esc(label)}</figcaption>${grid}</figure>`;
-    }).join('');
-  }
-
   function attachAnswer(slot, item){
-    const answerBody = item.answer_pieces?.length ? sourcePieces(item.answer_pieces,item) : mdToHtml(item.answer || '');
-    const content = item.answer || item.answer_pieces?.length || item.answer_visuals?.length || item.coach_answer_figures?.length ? '<details><summary>查看原文答案</summary>' + answerBody +
-      sourcePieces(item.answer_visuals,item) +
-      coachSourceMarkup(item.coach_answer_figures,true) +
-      (item.answer_refs || []).map(ref => `<button class="text-btn" data-qb-chunk="${Number(ref.chunk_id)}">答案出处 ${esc(ref.ref || '')}</button>`).join(' ') +
-      coachSourceMarkup(item.coach_answer_refs) + '</details>' :
-      item.exam_reference_answer?.answer ? '<details><summary>查看 AI 参考答案</summary>' +
-        '<p class="sub">根据题面生成，供核对。</p>' + mdToHtml(item.exam_reference_answer.answer) + '</details>' : '';
+    const answer = questionBankAnswerMarkup(item);
+    const content = answer ? `<details><summary>查看${answer.label}</summary>${answer.body}</details>` : '';
     if (slot.dataset.content === content) return;
     const opened = $('details', slot)?.open;
     slot.dataset.content = content;
     slot.innerHTML = content;
     if (opened && $('details', slot)) $('details', slot).open = true;
-    slot.querySelectorAll('[data-qb-chunk]').forEach(button => {
-      button.onclick = () => openChunk(Number(button.dataset.qbChunk)).catch(error => toast(error.message));
-    });
+    bindQuestionBankSources(slot);
   }
 
   function paintDistribution(data){
@@ -216,74 +169,6 @@ async function viewQuestionBank(subject, tabs){
       (stats.chapters || []).map(chapter => `<details><summary>${esc(chapter.name)} · ${Number(chapter.total)} 题</summary>
         ${countRows(chapter) || '<span class="sub">暂无考点</span>'}</details>`).join('');
   }
-
-  async function startExam(values){
-    const plan = await questionBankPost(subject, 'tags/estimate', values);
-    if (!current()) return;
-    if (!plan.eligible && !plan.precheck_failed) return toast('当前没有需要生成的题目');
-    const eta = plan.estimated_seconds == null ? '暂无历史耗时' : `预计约 ${plan.estimated_seconds} 秒`;
-    if (plan.calls && !await confirmBox(values.id ? '生成这道题的考点？' : '生成本章考点？',
-      (values.chapter ? '处理本章所有来源和题型。' : '') +
-      `预计最多调用 ${plan.calls} 次，${eta}。待处理 ${plan.eligible} 题，其中最多 ${plan.reference_answers || 0} 题需拟 AI 参考答案。待人工确认 ${plan.precheck_failed} 题，跳过 ${plan.skipped} 题。`)) return;
-    if (!current()) return;
-    const job = await questionBankPost(subject, 'tags/start', {...values, confirmed:true});
-    paintExamProgress(job);
-    scheduleExam(job.id, 80);
-    await displayQuestions(false, true);
-  }
-
-  function paintExamProgress(job){
-    if (!current()) return;
-    const active = job.state === 'running' || job.state === 'pausing';
-    examBuild.disabled = active;
-    examBuild.hidden = !selectedChapter();
-    if (job.state === 'idle'){ examProgress.replaceChildren(); return; }
-    const done = job.success + job.failed + job.skipped;
-    const phase = {preparing:'核对题面', answering:'生成 AI 参考答案', outline:'准备章节词表', tagging:'生成考点'};
-    const summary = `${job.single ? '单题考点' : job.chapter_name} · ${done}/${job.total} · 成功 ${job.success} · 失败 ${job.failed} · 跳过 ${job.skipped}${active && phase[job.phase] ? ' · ' + phase[job.phase] : ''}`;
-    examProgress.innerHTML = `<div class="row"><span class="sub">${esc(summary)}${job.state === 'pausing' ? ' · 正在保存已发出的请求' : ''}</span>
-      ${job.state === 'running' && !job.single ? '<button class="ghost" id="qb-pause-tags">暂停</button>' :
-        job.state === 'paused' ? '<button class="ghost" id="qb-resume-tags">继续</button>' : ''}</div>
-      ${job.reasons?.length ? '<details><summary>失败原因</summary>' + job.reasons.map(row =>
-        `<div class="sub">${esc(row.reason)} · ${Number(row.count)} 题</div>`).join('') + '</details>' : ''}`;
-    for (const action of ['pause','resume']){
-      const button = $('#qb-' + action + '-tags', host);
-      if (button) button.onclick = async () => {
-        button.disabled = true;
-        try {
-          const changed = await questionBankPost(subject, 'tags/' + action, {job_id:job.id});
-          paintExamProgress(changed);
-          scheduleExam(job.id, 80);
-        } catch(error){ toast(error.message); }
-        finally { button.disabled = false; }
-      };
-    }
-  }
-
-  function scheduleExam(jobId, delay=900){
-    clearTimeout(examTimer);
-    const refresh = examRefresh;
-    examTimer = setTimeout(async () => {
-      if (!current()) return;
-      try {
-        const job = await questionBankApi(subject, '/tags/status', jobId ? {id:jobId} : {});
-        if (!current() || refresh !== examRefresh) return;
-        const signature = JSON.stringify(job);
-        if (signature !== lastExamStatus){
-          lastExamStatus = signature;
-          paintExamProgress(job);
-          await displayQuestions(false, true);
-        }
-        const active = job.state === 'running' || job.state === 'pausing';
-        if (refresh === examRefresh) scheduleExam(active ? job.id : '', active ? 950 : 6500);
-      } catch(error){ if (current() && refresh === examRefresh) scheduleExam(jobId, 1600); }
-    }, delay);
-  }
-  examBuild.onclick = () => {
-    if (selectedChapter() && coachMode) return coachGo('exam', Q_BANK_VIEW.chapter);
-    if (selectedChapter()) startExam({chapter:Q_BANK_VIEW.chapter}).catch(error => toast(error.message));
-  };
-
 
   function chapterOptions(chapters){
     return chapters.map(ch => `<option value="${esc(ch.key)}">${esc(ch.label)} · ${esc(ch.source)}</option>`).join('');
@@ -366,11 +251,8 @@ async function viewQuestionBank(subject, tabs){
     const rows = data.items.map(item => `<details class="qbank-item" data-question="${esc(item.id)}" ${open.has(item.id) ? 'open' : ''}>
       <summary>${requested === Q_BANK_ALL ? `<span class="qb-item-chapter">${esc(item.chapter_name)}</span>` : ''}
       ${mdInline(item.stem.split('\n')[0].slice(0, 110))}${item.incomplete ? ' <span class="badge warn">原题待核对</span>' : ''}</summary>
-      <div class="qb-source-body">${item.pieces?.length ? sourcePieces(item.pieces,item) : mdToHtml(item.stem)}
-      ${sourcePieces(item.visuals,item)}${coachSourceMarkup(item.coach_figures,true)}</div>
-      ${item.option_pieces ? '<ul>' + Object.entries(item.option_pieces).map(([letter,parts]) =>
-        `<li><strong>${esc(letter)}.</strong> ${sourcePieces(parts,item)}</li>`).join('') + '</ul>' :
-        (item.options.length ? '<ul>' + item.options.map(o => '<li>' + mdInline(o) + '</li>').join('') + '</ul>' : '')}
+      ${questionBankPromptMarkup(item)}
+      ${questionBankOptionMarkup(item)}
       ${item.fidelity_flags?.includes('image_options_kept_as_group') ? '<p class="small muted">选项图按原页成组保留。</p>' : ''}
       ${item.fidelity_flags?.includes('source_answer_not_located') ? '<p class="small muted">未找到可确认的原文答案。</p>' : ''}
       ${item.coach_workbook ? `<p class="small muted">原书第 ${esc(item.coach_workbook.chapter)} 章 · ${esc(item.coach_workbook.heading)}${item.coach_workbook.shared_label ? ` · 共用选项 ${esc(item.coach_workbook.shared_label)}` : ''}</p>` : ''}
@@ -382,22 +264,13 @@ async function viewQuestionBank(subject, tabs){
       ${item.coach_refs?.length ? '<div class="coach-refs">' + coachSourceMarkup(item.coach_refs) + '</div>' : ''}
       <p class="small muted"><button class="text-btn" data-qb-source="${Number(item.doc_id)}">来源 · ${esc(item.title)}</button> ${item.refs.map(ref => `<button class="text-btn" data-qb-chunk="${Number(ref.chunk_id)}">${esc(ref.ref || '查看出处')}</button>`).join(' ')}</p>
       <div class="row"><label>移到章节 <select aria-label="移到章节"><option value="">待归章</option>${chapterOptions(data.chapters)}</select></label>
-      <button class="ghost" data-qb-assign="${esc(item.id)}">保存章节</button><button class="ghost" data-qb-share="${esc(item.share_item_id)}">分享此题</button></div><div class="qb-exam-slot" data-qb-tag-slot="${esc(item.id)}"></div></details>`).join('');
+      <button class="ghost" data-qb-assign="${esc(item.id)}">保存章节</button></div><div class="qb-exam-slot" data-qb-tag-slot="${esc(item.id)}"></div></details>`).join('');
     questionsHost.dataset.context = context;
     questionsHost.innerHTML = rows || '<div class="empty">当前筛选范围内没有这类题目。</div>';
-    bindCoachSources(questionsHost);
     questionsHost.querySelectorAll('[data-qb-tag-slot]').forEach((slot, i) => attachTag(slot, data.items[i]));
     questionsHost.querySelectorAll('[data-qb-answer-slot]').forEach((slot, i) => attachAnswer(slot, data.items[i]));
     if (patchTags && scrollTop != null) document.scrollingElement.scrollTop = scrollTop;
-    questionsHost.querySelectorAll('[data-qb-chunk]').forEach(button => {
-      button.onclick = () => openChunk(Number(button.dataset.qbChunk)).catch(e => toast(e.message));
-    });
-    questionsHost.querySelectorAll('[data-qb-source]').forEach(button => {
-      button.onclick = () => openDoc(Number(button.dataset.qbSource));
-    });
-    questionsHost.querySelectorAll('[data-qb-share]').forEach((button, i) => {
-      button.onclick = () => openShareExport(data.items[i].doc_id, data.items[i].title, button.dataset.qbShare);
-    });
+    bindQuestionBankSources(questionsHost);
     questionsHost.querySelectorAll('[data-qb-assign]').forEach((button, i) => {
       const select = $('select', button.closest('.qbank-item'));
       select.value = data.items[i].chapter;
@@ -416,8 +289,6 @@ async function viewQuestionBank(subject, tabs){
     const request = ++catalogRequest;
     const data = await questionBankApi(subject, '', sourceFilter());
     if (!current() || request !== catalogRequest) return;
-    coachMode = !!data.coach_mode;
-    examBuild.textContent = coachMode ? '研判本章考点' : '生成本章考点';
     const sourceOptions = data.browse_sources || [];
     if (Q_BANK_VIEW.source && !sourceOptions.some(doc => String(doc.id) === Q_BANK_VIEW.source)){
       Q_BANK_VIEW.source = '';
@@ -445,38 +316,7 @@ async function viewQuestionBank(subject, tabs){
       Q_BANK_VIEW.chapter = chapterSelect.value === 'unassigned' ? '' : chapterSelect.value;
       displayQuestions(true).catch(e => toast(e.message));
     };
-    if (init){
-      $('#qb-extraction-hint',host).textContent = data.coach_mode ? '在操作台描述要摘取的章节和资料，由子代理读取原件。' : '从已入库的资料摘取原题。';
-      management.open = !groups.length;
-      sourceHost.innerHTML = data.coach_mode ? '<button class="act" id="qb-coach">打开操作台摘题</button>' :
-        data.sources.length ? `<details open><summary>选择资料 · ${data.sources.length} 份</summary>
-        <div class="row"><label><input type="checkbox" id="qb-all"> 全选</label><button class="act" id="qb-start">批量摘取题目</button></div>
-        ${data.sources.map(doc => {
-          const waiting = doc.local_pdf && !doc.pdf_material_ready;
-          return `<div><label><input type="checkbox" data-qb-doc="${doc.id}" ${waiting ? 'disabled' : ''}>
-            ${esc(doc.title)} <span class="small muted">${esc(doc.category)}${waiting ? ' · 请先在资料中按章入库' : ''}</span></label></div>`;
-        }).join('')}</details>` :
-        '<p class="small muted">先在「资料」页签入库教材、考试资料或课件。</p>';
-      const coach = $('#qb-coach',sourceHost);
-      if (coach) coach.onclick=()=>coachGo('questions', selectedChapter() ? Q_BANK_VIEW.chapter : null);
-      const all = $('#qb-all', sourceHost);
-      const button = $('#qb-start', sourceHost);
-      if (all) {
-        const checks = [...sourceHost.querySelectorAll('[data-qb-doc]:enabled')];
-        all.onchange = () => checks.forEach(el => { el.checked = all.checked; });
-        button.onclick = async () => {
-          const doc_ids = checks.filter(el => el.checked).map(el => Number(el.dataset.qbDoc));
-          if (!doc_ids.length) return toast('请先勾选要摘题的资料');
-          const note = `共 ${doc_ids.length} 份。每章并行摘题和摘答案，两步完成后再配对。考试资料按章名并入教材题库。模型读取入库文字及 LaTeX，按用量计费。`;
-          if (!await confirmBox('批量摘取题目？', note)) return;
-          if (!current()) return;
-          button.disabled = true;
-          try { await watch(await questionBankPost(subject, 'start', {doc_ids, confirmed:true})); }
-          catch(e){ toast(e.message); }
-          finally { button.disabled = false; }
-        };
-      }
-    }
+    if (init) management.open = !groups.length;
     await displayQuestions(reset);
   }
 
@@ -489,39 +329,126 @@ async function viewQuestionBank(subject, tabs){
     load(false, true).catch(error => toast(error.message));
   };
 
-  async function watch(state){
-    let savedChapters = 0;
-    while (current()){
-      const button = $('#qb-start', sourceHost);
-      if (button) button.disabled = state.active;
-      if (state.active && !progressHost.hasChildNodes()) management.open = true;
-      progressHost.innerHTML = state.files.map(file => `<details class="qbank-item">
-        <summary>${esc(file.category + ' · ' + file.title)} · ${Q_BANK_STATUS[file.status]}
-        ${file.total_parts ? ' · ' + Number(file.parts || 0) + '/' + Number(file.total_parts) + ' 段' : ''}
-        · ${Number(file.questions || 0)} 题${file.answers ? ' · ' + Number(file.answers) + ' 题有原文答案' : ''}</summary>
-        ${file.chapter ? `<p class="small muted">${esc(file.chapter)} · ${esc(Q_BANK_STAGES[file.stage] || '')}
-        · ${Number(file.chapters_done || 0)}/${Number(file.chapters_total)} 个章节已完成</p>` : ''}
-        ${file.stages ? `<p class="small muted">摘题 ${esc(Q_BANK_STEP[file.stages.questions])}
-          · 摘答案 ${esc(Q_BANK_STEP[file.stages.answers])} · 配对 ${esc(Q_BANK_STEP[file.stages.matching])}</p>` : ''}
-        ${file.warnings?.length ? '<ul>' + file.warnings.map(w => '<li>' + esc(w) + '</li>').join('') + '</ul>' : ''}</details>`).join('');
-      const completed = state.files.reduce((n, file) => n + (file.chapters_done || 0), 0);
-      if (!state.active){
-        if (state.files.length) await load(false, true);
-        return;
-      }
-      if (completed > savedChapters){
-        savedChapters = completed;
-        await load();
-      }
-      await new Promise(resolve => setTimeout(resolve, 1500));
-      if (!current()) return;
-      state = await questionBankApi(subject, '/progress');
-    }
-  }
-
   await load(true, true);
-  if (current()){
-    watch(await questionBankApi(subject, '/progress')).catch(e => toast(e.message));
-    scheduleExam('', 10);
+}
+
+function questionBankSourcePieces(parts, item){
+  const captions = {table_crop:'原表',image_crop:'原图',formula_crop:'公式原图',text_crop:'原文裁片'};
+  return (parts || []).map(part => {
+    if (part.type === 'formula_candidate'){
+      const delimiter = part.display ? '$$' : '$';
+      const math = delimiter + part.latex + delimiter;
+      return (part.display ? mdToHtml(math) : mdInline(math)) +
+        (part.label?.display ? ` <span class="small muted">${esc(part.label.display)}</span>` : '');
+    }
+    if (!Object.hasOwn(captions,part.type)){
+      return part.type === 'caption' ? `<div class="small muted">${esc(part.text || '')}</div>` : esc(part.text || '');
+    }
+    const location = part.source?.location || 'PDF 页';
+    const hash = part.asset?.sha256, label = captions[part.type] + ' · ' + location + ' ' + Number(part.source?.page);
+    const grid = part.type === 'table_crop' && Array.isArray(part.grid_candidate) ?
+      '<details><summary>查看识别出的表格候选</summary><div style="overflow:auto"><table>' +
+      part.grid_candidate.map(row => '<tr>' + row.map(cell => `<td>${esc(cell?.text || '')}</td>`).join('') +
+        '</tr>').join('') + '</table></div></details>' : '';
+    if (!/^[0-9a-f]{64}$/.test(hash || '')) return grid || `<div class="small muted">${esc(label)} · 裁片不可用</div>`;
+    const href = '/api/question-bank/crop?' + new URLSearchParams({subject:SUBJ.cur,id:item.id,sha:hash});
+    return `<figure class="qb-source-crop"><a href="${esc(href)}" target="_blank" rel="noopener">
+      <img loading="lazy" src="${esc(href)}" alt="${esc(label + '（裁片缺失时，请查看来源）')}"></a>
+      <figcaption class="small muted">${esc(label)}</figcaption>${grid}</figure>`;
+  }).join('');
+}
+
+function questionBankPromptMarkup(item){
+  return `<div class="qb-source-body">${item.pieces?.length ? questionBankSourcePieces(item.pieces,item) : mdToHtml(item.stem)}
+    ${questionBankSourcePieces(item.visuals,item)}${questionBankFigureMarkup(item)}</div>`;
+}
+
+function questionBankAnswerMarkup(item){
+  if (String(item.answer || '').trim() || item.answer_pieces?.length || item.answer_visuals?.length || item.coach_answer_figures?.length){
+    const text = item.answer_pieces?.length ? questionBankSourcePieces(item.answer_pieces,item) : mdToHtml(item.answer || '');
+    const refs = (item.answer_refs || []).map(ref =>
+      `<button type="button" class="text-btn" data-qb-chunk="${Number(ref.chunk_id)}">答案出处 ${esc(ref.ref || '')}</button>`);
+    return {label:'原文答案', body:text + questionBankSourcePieces(item.answer_visuals,item) +
+      coachSourceMarkup(item.coach_answer_figures,true) + refs.join(' ') + coachSourceMarkup(item.coach_answer_refs)};
   }
+  if (item.exam_reference_answer?.answer) return {label:'AI 参考答案',
+    body:'<p class="sub">根据题面生成，供核对。</p>' + mdToHtml(item.exam_reference_answer.answer)};
+  return null;
+}
+
+function bindQuestionBankSources(host){
+  bindCoachSources(host);
+  host.querySelectorAll('[data-qb-chunk]').forEach(button => {
+    button.onclick = () => openChunk(Number(button.dataset.qbChunk)).catch(error => toast(error.message));
+  });
+  host.querySelectorAll('[data-qb-source]').forEach(button => {
+    button.onclick = () => openDoc(Number(button.dataset.qbSource));
+  });
+}
+
+function questionBankFigureMarkup(item){
+  const shared = item.coach_group?.figures || [];
+  const figureKey = ref => JSON.stringify([ref.file, ref.start, ref.end, ref.crop]);
+  const sharedKeys = new Set(shared.map(figureKey));
+  return coachSourceMarkup((item.coach_figures || []).filter(ref => !sharedKeys.has(figureKey(ref))), true);
+}
+
+function questionBankOptionMarkup(item){
+  const options = item.options || [];
+  const group = item.coach_group;
+  const groupOptions = group?.options || [];
+  const duplicateGroupOptions = groupOptions.length === options.length &&
+    groupOptions.every((text, i) => text === options[i]);
+  const structured = Object.entries(item.option_pieces || {});
+  const separateOptions = structured.length ? `<ul>${structured.map(([letter,parts]) =>
+    `<li><strong>${esc(letter)}.</strong> ${questionBankSourcePieces(parts,item)}</li>`).join('')}</ul>` :
+    (duplicateGroupOptions ? '' : questionBankTextOptions(options));
+  return coachGroupMarkup(item, structured.length > 0 && duplicateGroupOptions) + separateOptions;
+}
+
+function questionBankTextOptionEntries(options, keys=[]){
+  const entries = options.map((value, i) => {
+    const text = String(value ?? '');
+    const prefix = /^\s*(?:[（(]\s*([a-zＡ-Ｚａ-ｚ])\s*[）)]|([a-zＡ-Ｚａ-ｚ])\s*[.．、:：)）])\s*/iu.exec(text);
+    const key = keys[i] || prefix?.[1] || prefix?.[2] || '';
+    return {key: key.normalize('NFKC').toUpperCase(), text: prefix ? text.slice(prefix[0].length) : text};
+  });
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+  const used = new Set(entries.map(entry => entry.key));
+  return entries.map(({key, text}, i) => {
+    if (!key) {
+      const next = alphabet[i];
+      key = next && !used.has(next) ? next : [...alphabet].find(letter => !used.has(letter)) || String(i + 1);
+      used.add(key);
+    }
+    return {key, text};
+  });
+}
+
+function questionBankTextOptions(options, keys=[]){
+  if (!options.length) return '';
+  return '<ul>' + questionBankTextOptionEntries(options,keys).map(({key,text}) =>
+    `<li><strong>${esc(key)}.</strong> ${mdInline(text)}</li>`).join('') + '</ul>';
+}
+
+// 每道配比或比较题展开后都要能看到共用选项，包括首题不在当前分页时。
+function coachGroupMarkup(item, skipTextOptions=false){
+  const group = item.coach_group;
+  if (!group) return '';
+  const label = group.label || item.coach_workbook?.shared_label || '';
+  const keys = group.keys || [];
+  const options = group.options || [];
+  const figures = group.figures || [];
+  const list = skipTextOptions ? '' : questionBankTextOptions(options, keys);
+  if (!list && !figures.length) return '';
+  const images = figures.map((ref, i) => {
+    // 当同一裁片包含几个选项时，旧题库的映射可能写成 AB。
+    const key = !options.length || keys.length === figures.length ? keys[i] || '' : '';
+    const letters = /^[A-Z]+$/.test(key) ? [...key].join('、') : key;
+    const caption = `${letters ? letters + ' · ' : ''}共用选项${label ? ' ' + label : ''}`;
+    return `<figure class="qb-source-crop">
+      <img loading="lazy" src="${esc(coachPageUrl(ref, ref.start))}" alt="${esc(caption)}">
+      <figcaption>${esc(caption)}</figcaption></figure>`;
+  }).join('');
+  return `<div class="qb-group">${list}${images}</div>`;
 }
