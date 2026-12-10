@@ -13,5 +13,5 @@
 | PyMuPDF | AGPL-3.0 或 Artifex 商业许可。[官方许可说明](https://pymupdf.io/licensing) | Python 依赖清单 `requirements.txt` |
 | bge-small-zh-v1.5 ONNX | [Xenova 模型卡](https://huggingface.co/Xenova/bge-small-zh-v1.5)及[原始模型](https://huggingface.co/BAAI/bge-small-zh-v1.5) | 模型下载脚本 |
 
-Python 和 Node.js 的安装依赖随其发行物提供许可文本。源码包不附带已安装的虚拟环境、npm 依赖、模型权重或 PyMuPDF 二进制。另行制作含第三方依赖的安装包或提供托管服务时，请分别遵守适用许可，特别是 PyMuPDF 的许可和再分发条件。
+Windows x64 压缩包附带 [Astral Python Build Standalone 的 CPython 3.13.18](https://github.com/astral-sh/python-build-standalone/releases/tag/20261208) 和 [Node.js 24.9.0](https://nodejs.org/en/blog/release/v24.9.0)，原发行物的许可证随各自运行时提供。运行 `install.cmd` 时另行下载应用依赖、Harness 和嵌入模型。另行制作含第三方依赖的安装包或提供托管服务时，请分别遵守适用许可，特别是 PyMuPDF 的许可和再分发条件。
 

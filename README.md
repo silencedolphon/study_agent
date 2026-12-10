@@ -4,11 +4,15 @@
 
 ## Windows 安装与启动
 
-1. 安装 [Python 3.13](https://www.python.org/downloads/)（启用 Python Launcher）和 [Node.js 24.9 或更新版本](https://nodejs.org/en/download)。
-2. 解压源码，双击 `install.cmd`。它为此版本建立独立 Python 环境并安装 Harness，再在用户数据目录准备本地嵌入模型。
+1. 从 [GitHub Releases](https://github.com/silencedolphon/study_agent/releases/latest) 下载 `study_agent-v1.0-windows-x64.zip`，解压到自己的文件夹。压缩包内置 Python 3.13.18 和 Node.js 24.9.0，无需另行安装。
+2. 双击 `install.cmd`。首次安装会联网下载 Python 依赖、Harness 和本地嵌入模型。
 3. 双击 `start.cmd`，打开 [学习看板](http://127.0.0.1:1037/)。
 4. 在「设置 → 操作台参数」输入自己的 API 密钥。如果使用自定义端点，请同时填写支持 Messages API 的地址和该地址的密钥。
 5. 创建或选择学科，上传教材、课件或考试资料。可以在「操作台」提出精讲、摘题和整理考点的要求。
+
+如果下载的是源码包，先安装 [Python 3.13](https://www.python.org/downloads/)（启用 Python Launcher）和 [Node.js 24.9 或更新版本](https://nodejs.org/en/download)，再运行 `install.cmd`。
+
+维护者可用 `python tools/build_windows_bundle.py study_agent-v1.0-windows-x64.zip` 将当前 Git 提交和经过 SHA-256 验证的运行时打包。
 
 默认数据目录为 `%LOCALAPPDATA%\StudyAgent`。个人资料、学习状态和配置都写入数据目录。可用 `start.cmd --data-dir "D:\我的学习看板"` 指定独立数据目录。
 
