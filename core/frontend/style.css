@@ -836,7 +836,7 @@ button.act:disabled{opacity:.45;cursor:not-allowed;filter:none}
 .pv-sec-head h3{font-size:16px}
 .pv-sec-meta{color:var(--dim);font-size:11.5px;margin-bottom:8px}
 .pv-why{margin:8px 0 2px;padding:8px 10px;border-left:2px solid var(--accent);
-  background:#171e28;border-radius:0 6px 6px 0;font-size:12.5px;line-height:1.8}
+  background:var(--panel2);color:var(--fg);border-radius:0 6px 6px 0;font-size:12.5px;line-height:1.8}
 .pv-why b{display:block;margin-bottom:3px;color:var(--accent)}
 .pv-text{font-size:13px;line-height:1.9;color:var(--fg)}
 .pv-sub{margin-top:10px;font-size:12.5px;line-height:1.9}
@@ -851,7 +851,7 @@ button.act:disabled{opacity:.45;cursor:not-allowed;filter:none}
 .pv-core-row b{flex:0 0 120px;color:var(--accent);word-break:break-word}
 .pv-lecture,.pv-pit{margin:0;padding-left:20px;font-size:13px;line-height:1.9}
 .pv-qa{border:1px solid var(--line);border-radius:8px;margin:6px 0;
-  background:#131720}
+  background:var(--panel);color:var(--fg)}
 .pv-qa>summary{cursor:pointer;padding:8px 10px;font-size:13px;line-height:1.7}
 .pv-ans{padding:8px 10px 9px;color:#cfe0ff;font-size:12.5px;line-height:1.85;
   border-top:1px dashed var(--line)}

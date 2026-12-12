@@ -37,7 +37,8 @@ function chooseSettingsPage(view, tab){
   const pane=$('#settings-pane', settingsBox);
   pane.innerHTML='';
   if(tab==='appearance'){
-    pane.innerHTML='<h3>字体格式</h3><div data-settings-appearance></div>';
+    pane.innerHTML='<h3>字体格式</h3><div data-settings-appearance></div>' + kpDisplayPaneHtml();
+    kpDisplayBind();
     renderDashboardAppearance($('[data-settings-appearance]',pane));
   } else if(tab==='console'){
     renderConsoleSettings(view,pane);
@@ -203,6 +204,9 @@ function renderConsoleSettings(view,pane){
         else field.value=stored;
       }
       for(const key of result.saved || []) view.values.delete(key);
+      if(result.saved?.some(key=>key==='CONSOLE_API_KEY' || key==='CONSOLE_BASE_URL')){
+        await Promise.all([refreshChatAvailability(), loadFirstrun(true)]);
+      }
       if(form.isConnected){
         renderConsoleSettings(view,pane);
         settingsStatus($('[role="status"]',pane), result.errors?.join('　') || '已保存。后续操作台任务将使用新参数。',Boolean(result.errors?.length));

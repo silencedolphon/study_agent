@@ -687,7 +687,7 @@ _FIELDS: list[dict] = [
      "hint": "填写支持 Messages API 的根地址，Harness 会在请求时追加 /v1/messages。"},
     {"pipeline": "console", "key": "CONSOLE_API_KEY", "label": "API 密钥", "type": "secret",
      "default": "",
-     "hint": "官方地址可沿用本机已有 DeepSeek 密钥。更换 API 地址时请在同一次保存中填写新地址对应的密钥。"},
+     "hint": "默认的 DeepSeek 官方接口可与问答共用此密钥。切换到自定义地址时，请同时填写对应的密钥，问答不会使用该密钥。"},
     {"pipeline": "console", "key": "CONSOLE_REASONING_EFFORT", "label": "推理强度", "type": "enum",
      "choices": ["auto", "off", "low", "high", "max"], "default": "auto",
      "hint": "自动档让自学教练使用 max，普通操作台使用模型默认档。off 关闭推理。"},
@@ -1182,19 +1182,21 @@ def _with_figure_effort(payload):
 _HOOKS: dict = {"installed": False, "orig_load_api_key": None}
 
 
-def credential_ready() -> dict:
-    """凭据链（环境变量 / `~/.dsh/.credentials.yaml`）当前是否可用。
+def qa_api_key(api_base: str) -> str:
+    """问答单独配置优先。仅在两个官方接口间复用操作台凭据。"""
+    with _SETTINGS_LOCK:
+        key = pipeline_key("chat")
+        if key:
+            return key
+        if (api_base.rstrip("/") in ("https://api.deepseek.com", "https://api.deepseek.com/v1")
+                and _console_destination(_SETTINGS) == CONSOLE_OFFICIAL_BASE_URL):
+            return _console_key()
+        return ""
 
-    设置窗口靠它说一句实话："密钥留空"到底还能不能跑——而不是让人猜。
-    """
-    try:
-        ch = _mod("chat")
-        fn = _HOOKS.get("orig_load_api_key") or ch.load_api_key
-        k = str(fn() or "")
-        return {"ok": bool(k), "tail": k[-4:] if k else ""}
-    except Exception as e:                     # noqa: BLE001
-        return {"ok": False, "tail": "",
-                "error": "%s: %s" % (type(e).__name__, e)}
+
+def credential_ready() -> dict:
+    """首次运行提示和设置页使用与问答请求相同的判断，不暴露密钥。"""
+    return {"ok": bool(qa_api_key(value_of("CHAT_BASE_URL"))), "tail": ""}
 
 
 def install_hooks() -> dict:

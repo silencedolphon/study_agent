@@ -5214,9 +5214,15 @@ def delete_mistakes(conn, ids, only_resolved, all_):
     return {"deleted": cur.rowcount, "remaining": int(left)}
 
 
+def _qa_key_hint(base):
+    if (base.rstrip("/") not in ("https://api.deepseek.com", "https://api.deepseek.com/v1")
+            or config.CONSOLE_BASE_URL.rstrip("/") != config.CONSOLE_OFFICIAL_BASE_URL):
+        return "自定义接口不共用操作台密钥，请单独配置问答的 CHAT_API_KEY。"
+    return "请在「设置 → 操作台参数」填写并保存 DeepSeek API 密钥。"
+
+
 def api_chat_status():
     """检查问答助手是否可用（密钥是否就绪、模型名）。"""
-    from core import chat as chat_mod
     out = {
         "ok": False,
         "model": config.CHAT_MODEL,
@@ -5226,13 +5232,9 @@ def api_chat_status():
         "thinking": bool(config.value_int("CHAT_THINKING", 0)),
         "reasoning_effort": config.CHAT_REASONING_EFFORT,
     }
-    try:
-        if not chat_mod.load_api_key():
-            raise RuntimeError("没有找到可用的 API 密钥")
-        out["key"] = True
-        out["ok"] = True
-    except Exception as e:
-        out["error"] = str(e)
+    out["ok"] = out["key"] = bool(config.qa_api_key(out["base"]))
+    if not out["ok"]:
+        out["error"] = _qa_key_hint(out["base"])
     return out
 
 
@@ -5252,8 +5254,6 @@ def api_firstrun(conn):
     """
     n = int(conn.execute("SELECT COUNT(*) AS n FROM documents").fetchone()["n"])
     credential = config.credential_ready()
-    if not credential["ok"] and not study_console.runtime_ready():
-        credential = {"ok": True, "tail": ""}
     return {
         "docs": n,
         "empty": n == 0,
@@ -5531,11 +5531,17 @@ def api_chat_stream(handler, payload):
             emit({'type': 'done', 'usage': {}, 'elapsed': 0.0})
             return
 
+        # 绑定本次请求的目标地址，避免其他管线并发切换全局端点。
+        base = run_ctx.api_base if run_ctx is not None else config.CHAT_BASE_URL
+        key = config.qa_api_key(base)
+        if not key:
+            emit({"type": "error", "message": _qa_key_hint(base)})
+            return
         msgs = chat_mod.build_messages(query, ev, history)
         t0 = time.perf_counter()
         for kind, data in chat_mod.stream_chat(msgs, model=model, max_tokens=max_tokens,
                                                thinking=thinking, reasoning_effort=effort,
-                                               run_context=run_ctx):
+                                               api_key=key, api_base=base, run_context=run_ctx):
             if kind == 'delta':
                 emit({'type': 'delta', 'text': data})
             elif kind == 'usage':

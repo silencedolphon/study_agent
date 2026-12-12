@@ -749,14 +749,14 @@ def stream_chat(messages: list[dict], model: str = CHAT_MODEL,
                 max_tokens: int = 2048, thinking: bool = False,
                 timeout: int = 300, temperature: float = 0.3,
                 reasoning_effort: str | None = None,
-                api_key: str | None = None, run_context=None):
+                api_key: str | None = None, run_context=None, *, api_base: str | None = None):
     """流式响应在本地连接关闭前持有同一共享额度。"""
     from . import kp_build
     def events():
         return _stream_chat_unthrottled(
             messages, model=model, max_tokens=max_tokens, thinking=thinking,
             timeout=timeout, temperature=temperature, reasoning_effort=reasoning_effort,
-            api_key=api_key, run_context=run_context)
+            api_key=api_key, run_context=run_context, api_base=api_base)
     def deliver():
         for event in events():
             # 生成器暂停时控制权已经回到消费者；消费者的新请求不能借用此槽。
@@ -773,7 +773,7 @@ def _stream_chat_unthrottled(messages: list[dict], model: str = CHAT_MODEL,
                 max_tokens: int = 2048, thinking: bool = False,
                 timeout: int = 300, temperature: float = 0.3,
                 reasoning_effort: str | None = None,
-                api_key: str | None = None, run_context=None):
+                api_key: str | None = None, run_context=None, *, api_base: str | None = None):
     """流式调用，逐段 yield (kind, data)。
 
     kind: "delta" 文本增量 | "usage" 用量 | "done" 结束
@@ -796,12 +796,12 @@ def _stream_chat_unthrottled(messages: list[dict], model: str = CHAT_MODEL,
         thinking = bool(ctx.thinking)
         reasoning_effort = ctx.reasoning_effort if thinking else None
         effective_max = int(ctx.max_tokens or 0)
-        stream_base = str(ctx.api_base or DEEPSEEK_BASE)
+        stream_base = str(api_base or ctx.api_base or DEEPSEEK_BASE)
     else:
         pipeline = agent_bridge.current_pipeline()
         cap = config.token_cap(pipeline)
         effective_max = cap if cap > 0 else 0
-        stream_base = DEEPSEEK_BASE
+        stream_base = api_base or DEEPSEEK_BASE
     request = agent_bridge.AgentRequest(
         pipeline=pipeline, messages=messages, model=model,
         max_tokens=int(effective_max), thinking=bool(thinking),

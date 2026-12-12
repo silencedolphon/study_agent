@@ -14,7 +14,7 @@ def default_data_dir() -> Path:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="学习看板 Study Agent v1.0")
-    parser.add_argument("--version", action="version", version="Study Agent 1.0.0")
+    parser.add_argument("--version", action="version", version="Study Agent 1.0.1")
     parser.add_argument("--data-dir", type=Path, default=default_data_dir(), help="学习看板数据目录")
     parser.add_argument("--no-open", action="store_true", help="启动时不打开浏览器")
     args = parser.parse_args()

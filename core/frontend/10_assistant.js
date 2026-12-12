@@ -449,9 +449,22 @@ function setTurnEv(i, ev){
   CHAT.turnEv[i] = ev || [];
 }
 
+async function refreshChatAvailability(){
+  const ta = $('#chatq'), btn = $('#chatgo'), warning = $('#chat-key-warning');
+  if (!ta || !btn || !warning) return;
+  const request = ++chatStatusRequest;
+  let st;
+  try { st = await api('/api/chat/status'); }
+  catch(e){ st = {ok:false, error:e.message}; }
+  if (request !== chatStatusRequest || !ta.isConnected) return;
+  ta.disabled = !st.ok;
+  btn.disabled = !st.ok || CHAT.busy;
+  warning.hidden = !!st.ok;
+  warning.querySelector('span').textContent = st.ok ? '' : '问答暂不可用：' + (st.error || '请检查模型设置');
+}
+let chatStatusRequest = 0;
+
 async function viewAssistant(){
-  let st = {ok:false, error:'', model:''};
-  try { st = await api('/api/chat/status'); } catch(e){ st.error = e.message; }
   let docs = [];
   try { docs = (await api('/api/docs')).documents || []; } catch(e){}
 
@@ -471,10 +484,10 @@ async function viewAssistant(){
   $('#view').innerHTML = `
     <div class="card">
       <h2>问答 <span class="small muted">基于你的资料，回答附出处</span></h2>
-      ${st.ok ? '' : `<div class="sub" style="color:var(--bad);margin-top:8px">
-        问答暂不可用：${esc(st.error || '请检查模型设置')}
-        <button class="ghost" onclick="openSettings()">打开设置</button>
-      </div>`}
+      <div id="chat-key-warning" class="sub" style="color:var(--bad);margin-top:8px" hidden>
+        <span></span>
+        <button class="ghost" onclick="openSettings('console')">打开设置</button>
+      </div>
       ${docs.length ? '' : `<div class="sub" style="margin-top:8px">
         还没有资料。<a href="#" onclick="go('docs');return false">添加资料</a>后即可提问。</div>`}
       <div class="row" style="margin-top:10px">
@@ -491,8 +504,8 @@ async function viewAssistant(){
       <div id="chatwrap" class="${CHAT.msgs.length?'':'is-empty'}" style="margin-top:14px">
         <div id="thread">${hist}</div>
         <div id="chatbar">
-          <textarea id="chatq" placeholder="输入你的问题…" ${st.ok?'':'disabled'}></textarea>
-          <button class="act" id="chatgo" ${st.ok?'':'disabled'}>发送</button>
+          <textarea id="chatq" placeholder="输入你的问题…" disabled></textarea>
+          <button class="act" id="chatgo" disabled>发送</button>
         </div>
         <div class="hint" style="margin-top:7px">回车发送 · Shift+回车换行</div>
       </div>
@@ -504,7 +517,8 @@ async function viewAssistant(){
     ta.addEventListener('keydown', e => {
       if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendChat(); }
     });
-    if (CHAT.msgs.length === 0) safeFocus(ta);
+    await refreshChatAvailability();
+    if (!ta.disabled && !CHAT.msgs.length && !document.querySelector('dialog[open]')) safeFocus(ta);
   }
   const th = $('#thread');
   if (th) th.scrollTop = th.scrollHeight;
@@ -1027,7 +1041,8 @@ function bindCiteClicks(root){
 async function sendChat(){
   if (CHAT.busy) return;
   const ta = $('#chatq');
-  const q = (ta ? ta.value : '').trim();
+  if (!ta || ta.disabled) return;
+  const q = ta.value.trim();
   if (!q) return;
   ta.value = '';
   CHAT.busy = true;
@@ -1124,7 +1139,7 @@ async function sendChat(){
   CHAT.msgs.push({role:'user', content:q});
   CHAT.msgs.push({role:'assistant', content:answer});
   CHAT.busy = false;
-  if (btn) { btn.disabled = false; btn.textContent = '发送'; }
+  if (btn) { btn.disabled = ta.disabled; btn.textContent = '发送'; }
   // 只绑定本轮这条消息；历史消息的绑定在 viewAssistant 里做。
   // 早先这里调的是全局 bindCiteClicks()，会把所有历史消息重新绑一遍，
   // 而绑定逻辑当时又是全局查找 id，于是多轮之后跳转全指向第一轮。

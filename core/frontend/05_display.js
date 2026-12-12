@@ -22,9 +22,8 @@ function kpWindowSet(width, height){
     evPopPlace(null);
 }
 function kpDisplayPaneHtml(){
-  return `<h3>显示设置</h3><div class="pdesc">调整教材和课件知识点的阅读窗口。</div>
+  return `<h3>知识点窗口大小</h3>
     <div class="settings-card kp-window-settings">
-      <h4>知识点窗口大小</h4>
       <div class="small muted">比例按当前网页可视区域计算，拖动窗口顶部可移动位置。</div>
       <div class="kp-window-preview" aria-label="窗口大小预览">
         <div id="kp-size-sample" class="kp-window-sample"><span>知识点窗口</span></div>

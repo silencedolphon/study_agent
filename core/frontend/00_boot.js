@@ -74,7 +74,7 @@ function renderFirstrun(){
   if (!(d.credential && d.credential.ok)) {
     out.push(`<div class="fr warn" id="fr-nokey">
       <div><h3>想用 AI 问答？</h3><div class="frbody">添加模型密钥后即可使用；资料浏览和本地检索已经可以使用。</div></div>
-      <button class="ghost" onclick="openSettings()">去设置</button>
+      <button class="ghost" onclick="openSettings('console')">去设置</button>
     </div>`);
   }
   // ② 库是空的：给"先做这三步"，并直接给一个能点的入口

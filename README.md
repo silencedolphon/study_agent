@@ -16,7 +16,7 @@
 
 默认数据目录为 `%LOCALAPPDATA%\StudyAgent`。个人资料、学习状态和配置都写入数据目录。可用 `start.cmd --data-dir "D:\我的学习看板"` 指定独立数据目录。
 
-知识库问答、预习等直接调用 DeepSeek 的功能可通过数据目录中的 `.env` 读取用户自行设置的 `DEEPSEEK_API_KEY`，字段见 `.env.example`。配置密钥前，仍可浏览看板和导入分享包。旧版 Office 格式的自动转换需要本机有支持对应格式的 Office 软件。教务系统课表抓取需要单独安装 timetable-pipeline 并在数据目录的 `.env` 设置 `STUDY_TIMETABLE_PIPELINE`。
+使用默认 DeepSeek 官方地址时，问答自动复用操作台密钥，保存后立即生效。已有的问答专用配置或数据目录 `.env` 中的 `DEEPSEEK_API_KEY` 优先。操作台自定义端点的密钥不会用于问答。预习等功能仍可从 `.env` 读取密钥，字段见 `.env.example`。配置密钥前，仍可浏览看板和导入分享包。旧版 Office 格式的自动转换需要本机有支持对应格式的 Office 软件。教务系统课表抓取需要单独安装 timetable-pipeline 并在数据目录的 `.env` 设置 `STUDY_TIMETABLE_PIPELINE`。
 
 ## 学习和分享
 
