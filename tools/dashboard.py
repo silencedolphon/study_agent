@@ -99,7 +99,7 @@ from core import search as search_mod, study  # noqa: E402
 from core import share as share_mod, share_collection  # noqa: E402
 from core import figure_cache as figure_cache_mod  # noqa: E402
 from core import subjects as subjects_mod  # noqa: E402（卡 C-0039：多学科）
-from core import school_timetable, study_console, study_coach, timetable  # noqa: E402
+from core import school_timetable, study_console, study_coach, study_schedule, timetable  # noqa: E402
 from core import review_practice, review_selftest, review_selftest_harness  # noqa: E402
 from core.console_dashboard import DashboardConsole  # noqa: E402
 
@@ -6933,8 +6933,12 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     if path == "/api/stats":
                         return self._json(api_stats(conn))
+                    if path == "/api/timetable/study-schedule":
+                        return self._json(study_schedule.handle())
                     if path == "/api/timetable":
                         try:
+                            if not any(k in qs for k in ("weekday","after_id","term","week","paged")):
+                                return self._json(study_schedule.handle("calendar"))
                             return self._json(timetable.lessons(qs.get("weekday"), qs.get("after_id"),
                                 term=qs.get("term"), week=qs.get("week"), paged=qs.get("paged") == "1"))
                         except ValueError as exc:
@@ -7149,6 +7153,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._dispatch_post(u, payload)
 
     def _dispatch_post(self, u, payload):
+            if u.path.startswith("/api/timetable/study-schedule/"):
+                try:
+                    return self._json(study_schedule.handle(u.path.removeprefix("/api/timetable/study-schedule/"), payload))
+                except (ValueError, sqlite3.Error) as exc:
+                    return self._json({"error": str(exc)}, 400)
             if u.path == "/api/timetable/import":
                 if not isinstance(payload, dict):
                     return self._json({"error": "课表导入参数必须为对象。"}, 400)

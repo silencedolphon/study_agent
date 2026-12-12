@@ -22,10 +22,25 @@ export async function apply(ctx) {
     return payload;
   }
 
-  async function runWorker(taskId, exec){
+  // Check the effective subagent model using the same catalog as the MCP client.
+  async function canReadImages(exec){
+    const route = exec.agent.session.requestHeader()?.config;
+    const provider = route?.provider ?? exec.agent.options.provider;
+    const model = workerModel || route?.model || exec.agent.options.model;
+    try {
+      if (!ctx.get('attachments')) return false;
+      const info = await ctx.get('llm').resolveModelInfo(provider, model, exec.signal);
+      return info.inputModalities?.includes('image') === true;
+    } catch {
+      exec.signal.throwIfAborted();
+      return false;
+    }
+  }
+
+  async function runWorker(taskId, exec, vision){
     let plan, child, stop;
     try {
-      plan = await bridge({action:'begin', task_id:taskId}, exec.signal);
+      plan = await bridge({action:'begin', task_id:taskId, can_read_images:vision}, exec.signal);
       child = await ctx.subagents.startActivation({provider:'spawn',label:plan.label,delivery:'caller',signal:exec.signal,
         parent:exec.agent,maxDepth:1,agentOptions,prompt:[{type:'text',text:plan.prompt}]});
       stop = () => { void child.dispose().catch(()=>{}); };
@@ -58,7 +73,8 @@ export async function apply(ctx) {
       if (!exec.agent || exec.agent.session.header.parentSession) throw new Error('只有主代理可以派发学习任务');
       if (taskIds.length < 1 || taskIds.length > maxWorkers) throw new Error(`每批可派发 1–${maxWorkers} 名子代理`);
       if (new Set(taskIds).size !== taskIds.length) throw new Error('请勿重复传入同一个 task_id');
-      return Promise.all(taskIds.map(async taskId => ({task_id:taskId, ...await runWorker(taskId, exec)})));
+      const vision = await canReadImages(exec);
+      return Promise.all(taskIds.map(async taskId => ({task_id:taskId, ...await runWorker(taskId, exec, vision)})));
     },
   })));
 }

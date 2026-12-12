@@ -1852,3 +1852,73 @@ button.qb-exam-chip{display:block;max-width:100%;white-space:nowrap;overflow:hid
 .coach-book-body p{margin:10px}
 .coach-book-choices{padding:0 10px 10px}
 @media(max-width:760px){.coach-textbook-dialog{width:calc(100vw - 28px);margin:auto}}
+
+/* 课件精讲中的页码与返回入口 */
+#coach-point-title{overflow-wrap:anywhere;max-height:18vh;overflow:auto}
+#coach-point-title .katex,.coach-kp-popup .mms-node .katex,.coach-course-tree .mms-node .katex{font-size:1.12em}
+.coach-slide-link{display:inline;min-height:0;padding:0 .1em;border:0;border-radius:4px;background:none;
+  color:var(--accent);font:inherit;cursor:pointer;text-decoration:underline;text-decoration-style:dotted;
+  text-underline-offset:.22em;white-space:nowrap}
+.coach-slide-link:hover,.coach-slide-link:focus-visible{background:#e5efe4;text-decoration-style:solid}
+.coach-slide-link.coach-related,.coach-slide-group>span>.coach-slide-link{margin:0 .15em;padding:.05em .45em;
+  border:1px solid var(--line);border-radius:7px;background:var(--panel2);font-size:.83em;text-decoration:none;font-weight:400}
+.coach-slide-link.coach-related:hover,.coach-slide-group>span>.coach-slide-link:hover{border-color:var(--accent)}
+#coach-slide-back:not([hidden]){color:var(--accent);background:var(--panel2);border-color:var(--accent)}
+#coach-slide-back[hidden],.coach-slide-group>span[hidden]{display:none}
+
+/* Learning schedule */
+#sp-planner{color:var(--text);min-width:0}
+#sp-planner h2,#sp-planner h3{margin:0}
+#sp-planner h3{font-size:1.05em;margin-top:1em}
+#sp-planner p{margin:.45em 0}
+.sp-title,.sp-line,.sp-wrap,.sp-week,#sp-planner footer{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.sp-title,#sp-planner footer{justify-content:space-between}
+.sp-line,.sp-wrap,.sp-grid,.sp-box,.sp-hint,.sp-warn,.sp-week{margin:12px 0}
+#sp-planner .sp-steps{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;font-size:.88em;margin:16px 0;color:var(--muted)}
+.sp-steps span{padding:6px 0;border-bottom:3px solid var(--line)}
+.sp-steps .active{color:var(--accent);font-weight:700;border-color:var(--accent)}
+.sp-steps .passed{border-color:#96b5a2}
+#sp-planner .sp-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+#sp-planner input:not([type=checkbox]),#sp-planner select{width:100%;min-width:0;padding:9px 10px;font-size:1em;box-sizing:border-box}
+#sp-planner .sp-grid label{display:grid;gap:6px;min-width:0;font-size:.93em}
+#sp-planner .sp-line>input{flex:1;min-width:140px}
+.sp-box{border:1px solid var(--line);padding:12px 16px;border-radius:12px}
+.sp-box>:last-child{margin-bottom:0}
+.sp-box strong{overflow-wrap:anywhere}
+#sp-planner button[aria-pressed=true]{background:#e2eee5;color:#234c3d;border-color:#7da28c}
+.sp-hint,.sp-warn{padding:10px 14px;border-radius:9px;font-size:.9em;line-height:1.55}
+.sp-hint{background:var(--panel2);color:var(--accent)}
+.sp-warn{background:#fff1dc;color:#844115}
+#sp-planner footer{border-top:1px solid var(--line);position:sticky;bottom:-1px;background:var(--panel);padding:12px 0 4px;margin-top:16px}
+.sp-week{justify-content:center}
+#console-study-plan{border-top:1px solid var(--line);margin:12px 0;padding-top:12px}
+@media(max-width:600px){
+  #sp-planner .sp-grid{grid-template-columns:1fr;gap:7px}
+  #sp-planner .sp-wrap{gap:5px}
+  #sp-planner .sp-steps{font-size:.8em}
+  .sp-time{width:100%;gap:5px}
+  .sp-week{gap:6px}
+  .sp-week span{width:100%;text-align:center;order:2}
+}
+
+#overview-timetable .ov-panel-head{flex-wrap:wrap}
+.modal .box:has(#sp-planner [data-calendar]){max-width:1220px}
+[data-calendar] .ov-week:has(time){--period-width:98px}
+[data-calendar] .ov-week .ov-period time{font-size:11px;letter-spacing:0;white-space:nowrap}
+.ov-week .ov-selfstudy{box-shadow:inset 4px 0 hsl(var(--course-hue) 46% 43%);
+  background:color-mix(in srgb,var(--panel) 86%,hsl(var(--course-hue) 60% 60%))}
+.ov-week div.ov-lesson{cursor:default}
+.ov-study b{color:var(--accent);font-size:11px;letter-spacing:.08em}
+.ov-week .ov-study{padding-left:12px}
+.ov-week .ov-conflict{background:#fff1dc;color:#7c3319;box-shadow:inset 4px 0 #be622f}
+.ov-week .ov-conflict :is(b,span){color:inherit}
+#sp-planner footer{z-index:3}
+#sp-planner .ov-week-scroll{max-height:51vh;overflow:auto}
+#sp-planner .ov-week thead th{position:sticky;top:0;z-index:2}
+#sp-planner .ov-week thead .ov-period{z-index:3}
+#console-study-plan{display:flex;gap:8px;flex-wrap:wrap}
+.sp-week strong{font-variant-numeric:tabular-nums}
+
+#overview-timetable{scroll-margin-top:85px}
+#sp-planner .ov-week .ov-period{font-size:13px}
+

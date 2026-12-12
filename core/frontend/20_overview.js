@@ -219,7 +219,7 @@ function timetableCourseKey(title){
   return title.normalize('NFKC').trim().replace(/\s+/g,' ').toLowerCase();
 }
 
-function timetableGrid(lessons, nPeriods, firstDay, today, week, courseColors){
+function timetableGrid(lessons, nPeriods, firstDay, today, week, courseColors, axis=null){
   const clockKey = row => row.start_time+'–'+row.end_time;
   const clockSlots = [...new Set(lessons.filter(row=>!row.start_period).map(clockKey))].sort();
   const days = WEEK_DAYS.map((_,i)=>{
@@ -255,10 +255,18 @@ function timetableGrid(lessons, nPeriods, firstDay, today, week, courseColors){
     clockEntries.forEach((rows,i)=>rows.forEach((lesson,lane)=>place(lesson,nPeriods+i,nPeriods+i,lane,rows.length)));
     return {tracks,slots};
   });
-  const lessonCard = lesson => `<button class="ov-lesson" type="button" data-lesson="${lesson.id}" title="编辑 ${esc(lesson.title)}">
-    <strong>${esc(lesson.title)}</strong><span>${esc(timetableSlot(lesson))}</span>
-    ${lesson.location || lesson.teacher ? `<span>${esc([lesson.location,lesson.teacher].filter(Boolean).join(' · '))}</span>`:''}
-    ${!week && lesson.weeks.length ? `<span>第 ${timetableWeeks(lesson.weeks)} 周</span>` : ''}</button>`;
+  const lessonCard = item => {
+    const lesson=item.original||item;
+    if(lesson.kind==='study')return `<div class="ov-lesson ov-study" data-study-date="${esc(lesson.date)}">
+      <b>${lesson.conflict?'时间冲突 · ':''}自习</b><strong>${esc(lesson.title)}</strong>
+      <span>${esc(timetableSlot(lesson))}</span>${lesson.goal?`<span>${esc(lesson.goal)}</span>`:''}</div>`;
+    const content=`<strong>${esc(lesson.title)}</strong><span>${esc(timetableSlot(lesson))}</span>
+      ${item.original&&lesson.estimated&&lesson.clock_start?`<span>约 ${lesson.clock_start}–${lesson.clock_end}</span>`:''}
+      ${lesson.location || lesson.teacher ? `<span>${esc([lesson.location,lesson.teacher].filter(Boolean).join(' · '))}</span>`:''}
+      ${!week && lesson.weeks.length ? `<span>第 ${timetableWeeks(lesson.weeks)} 周</span>` : ''}`;
+    return item.preview ? `<div class="ov-lesson">${content}</div>` :
+      `<button class="ov-lesson" type="button" data-lesson="${lesson.id}" title="编辑 ${esc(lesson.title)}">${content}</button>`;
+  };
   const dates = WEEK_DAYS.map((day,i)=>{
     const value = firstDay===null ? null : firstDay+i*TIMETABLE_DAY;
     const date = value===null ? null : new Date(value);
@@ -274,7 +282,7 @@ function timetableGrid(lessons, nPeriods, firstDay, today, week, courseColors){
       if (cell){
         const {lesson,rowSpan,colSpan} = cell;
         const hue = courseColors.get(timetableCourseKey(lesson.title));
-        html += `<td class="ov-slot ov-occupied" rowspan="${rowSpan}" colspan="${colSpan}" style="--course-hue:${hue}">${lessonCard(lesson)}</td>`;
+        html += `<td class="ov-slot ov-occupied${lesson.kind==='study'?' ov-selfstudy':''}${lesson.conflict?' ov-conflict':''}" rowspan="${rowSpan}" colspan="${colSpan}" style="--course-hue:${hue}">${lessonCard(lesson)}</td>`;
       } else {
         const start = i;
         while (cells[i+1]===null) i++;
@@ -283,8 +291,12 @@ function timetableGrid(lessons, nPeriods, firstDay, today, week, courseColors){
     }
     return html;
   }).join('');
-  const periodRows = Array.from({length:nPeriods},(_,i)=>
-    `<tr><th scope="row" class="ov-period">${timetablePeriodName(i+1)}</th>${renderSlots(i)}</tr>`).join('');
+  const periodRows = Array.from({length:nPeriods},(_,i)=>{
+    const band=axis?.[i];
+    const label=band?band.label:timetablePeriodName(i+1);
+    const clock=band?.start?`<time>${band.start}–${band.end}</time>`:'';
+    return `<tr><th scope="row" class="ov-period">${label}${clock}</th>${renderSlots(i)}</tr>`;
+  }).join('');
   const clockRows = clockSlots.map((range,i)=>
     `<tr><th scope="row" class="ov-period ov-clock">${esc(range)}</th>${renderSlots(nPeriods+i)}</tr>`).join('');
   const columns = days.map(({tracks})=>
@@ -300,7 +312,9 @@ async function mountTimetable(){
   const heading = '<div class="ov-panel-head"><h2>课程表</h2>';
   host.innerHTML = heading + '</div><div class="ov-empty" role="status">正在读取课程表…</div>';
   try {
-    const {lessons} = await api('/api/timetable');
+    const cal = await api('/api/timetable');
+    const {lessons,study_sessions=[]}=cal;
+    const hasStudy=study_sessions.length>0;
     if (!host.isConnected) return;
     const courseTitles = new Set([...lessons].sort((a,b)=>a.id-b.id).map(row=>timetableCourseKey(row.title)));
     // Step around the hue wheel to keep the first few course colors far apart.
@@ -311,13 +325,36 @@ async function mountTimetable(){
     const thisMonday = todayDate-(today-1)*TIMETABLE_DAY;
     const terms = [...new Set(lessons.map(row=>row.term).filter(Boolean))].sort().reverse();
     if (!terms.includes(TIMETABLE_VIEW.term)) TIMETABLE_VIEW.term = terms[0] || '';
-    host.innerHTML = heading + `<div class="row"><button type="button" class="ghost" id="lesson-import">导入教务课表</button>
+    const datedView=hasStudy && (!terms.length || !TIMETABLE_VIEW.byTerm);
+    host.innerHTML = heading + `<div class="row">
+      <button type="button" class="act" data-start>${hasStudy?'调整自习':'安排学习时间'}</button>
+      ${hasStudy?'<button type="button" class="ghost" data-clear>移除自习</button>':''}
+      ${hasStudy&&terms.length?`<button type="button" class="ghost" data-mode>${datedView?'按学期查看':'按日期查看'}</button>`:''}
+      <button type="button" class="ghost" id="lesson-import">导入教务课表</button>
       <button type="button" class="ghost" id="lesson-add">添加课程</button></div></div>
-      ${terms.length?'<div class="row ov-term-controls"><label>学期 <select id="lesson-term">' +
+      ${terms.length&&!datedView?'<div class="row ov-term-controls"><label>学期 <select id="lesson-term">' +
         terms.map(term=>`<option value="${esc(term)}">${esc(term)}</option>`).join('')+
         '</select></label><label>周次 <select id="lesson-week"></select></label></div>':''}
       <div class="small muted" id="lesson-date-hint" hidden></div>
-      <div class="ov-week-scroll" role="region" aria-label="课表" tabindex="0"></div>`;
+      <div data-calendar></div>`;
+    $('#lesson-add',host).onclick = () => editTimetableLesson({weekday:today},host);
+    $('#lesson-import',host).onclick = openTimetableImport;
+    $('[data-start]',host).onclick=()=>openStudyPlanner();
+    const mode=$('[data-mode]',host);
+    if(mode)mode.onclick=()=>{TIMETABLE_VIEW.byTerm=datedView;mountTimetable();};
+    if(hasStudy)$('[data-clear]',host).onclick=async()=>{
+      if(await confirmBox('从课程表移除所有自习？','将移除 '+study_sessions.length+' 次自习及其排课偏好，保留所有教务课程。')){
+        try{
+          await studyPost('clear',{revision:cal.revision});
+          TIMETABLE_VIEW.byTerm=false;
+          TIMETABLE_VIEW.monday=null;
+          await mountTimetable();
+        }catch(e){toast(e.message);}
+      }
+    };
+    const body=$('[data-calendar]',host);
+    if(datedView){studyCalendar(body,cal);return;}
+    body.innerHTML='<div class="ov-week-scroll" role="region" aria-label="课表" tabindex="0"></div>';
     const termSelect = $('#lesson-term',host), weekSelect = $('#lesson-week',host);
     const hint = $('#lesson-date-hint',host);
     const paint = () => {
@@ -344,11 +381,14 @@ async function mountTimetable(){
       const schedule = lessons.filter(row=>!row.term || row.term===term);
       const entries = schedule.filter(row=>!week || !row.weeks.length || row.weeks.includes(week));
       const nPeriods = schedule.reduce((last,row)=>Math.max(last,row.end_period || 0),12);
-      $('.ov-week-scroll',host).innerHTML = timetableGrid(entries,nPeriods,monday,todayDate,week,courseColors);
-      host.querySelectorAll('[data-lesson]').forEach(button=>button.onclick=()=>{
-        const lesson = lessons.find(row=>row.id===Number(button.dataset.lesson));
-        if (lesson) editTimetableLesson(lesson,host);
-      });
+      if(hasStudy && monday===null){
+        hint.hidden=false;
+        hint.textContent+=' 自习按具体日期安排，请切换到「按日期查看」。';
+      }
+      $('.ov-week-scroll',host).innerHTML = hasStudy && monday!==null ?
+        calendarGrid(cal,new Date(monday).toISOString().slice(0,10),false,entries) :
+        timetableGrid(entries,nPeriods,monday,todayDate,week,courseColors);
+      bindCalendarLessons(host,lessons);
     };
     if (termSelect){
       termSelect.value = TIMETABLE_VIEW.term;
@@ -356,8 +396,6 @@ async function mountTimetable(){
       weekSelect.onchange = () => { TIMETABLE_VIEW.weeks.set(TIMETABLE_VIEW.term,Number(weekSelect.value)); paint(); };
     }
     paint();
-    $('#lesson-add',host).onclick = () => editTimetableLesson({weekday:today},host);
-    $('#lesson-import',host).onclick = openTimetableImport;
   } catch(error){
     if (!host.isConnected) return;
     host.innerHTML = heading + '<button type="button" class="ghost">重试</button></div>' +

@@ -6,6 +6,8 @@ from contextlib import closing
 import json
 import base64
 import logging
+import re
+from typing import NamedTuple
 import os
 from pathlib import Path
 from queue import Empty, SimpleQueue
@@ -47,9 +49,29 @@ QUESTION_INSTRUCTIONS = (
 DESK_RETIRED_TOOLS = {f"{verb}_{name}_term" for verb in ("propose", "execute")
                       for name in ("add", "edit", "delete")}
 
+class LectureRead(NamedTuple):
+    metadata: dict
+    images: list
+
+
+def _lecture_guard(turn, name):
+    """A failed or duplicate lecture plan must not authorize an alternative write."""
+    prompt = turn.get("prompt", "")
+    if not turn.get("lecture_requested") and not re.search(r"精讲|逐页讲解|生成讲义|重做讲义", prompt):
+        return
+    if name in {"ingest_courseware", "ingest_pending", "retry_ingest"}:
+        if turn.get("lecture_requested") or not re.search(r"(?:课件|资料|文件|原件|PPT|PDF).{0,10}(?:入库|重建索引)|(?:入库|重建索引).{0,10}(?:课件|资料|原件|PPT|PDF)", prompt, re.I):
+            raise ValueError("精讲直接读取课件原件，无需资料入库。同章不同文件可分别登记 lecture，失败请报告具体原因。")
+    if name in {"save_note", "edit_note"} and not re.search(r"(?:写|存|做|记|建|整理|更新|生成|修改|另附).{0,8}笔记", prompt):
+        raise ValueError("不可用笔记替代正式精讲。请使用 study_plan 的 lecture 任务，未保存时如实报告。")
+
+
 CONSOLE_BASE = INSTRUCTIONS + QUESTION_INSTRUCTIONS
 TIMETABLE_CREDENTIAL_RULE = "不要在对话或提问卡索取 cURL、Cookie、账号、密码或验证码，只收集已有文件的本机路径。"
 TIMETABLE_PROMPT = (
+    "用户要求安排、制定或调整个人学习时间、自习或复习计划时，调用 open_page(target=study_schedule) 一次。"
+    "看板会自动弹出个性化卡片，收集学科、目标、频率、时长和周末偏好，按现有课程自动寻找空档。预览确认后将自习直接写入总览课程表。"
+    "不用用户填写空档。自习按日期排入课程表，不能用每周循环的教务课代替。不要重复询问卡片会收集的内容或提前宣称已保存。查看已有安排用 read_study_schedule。"
     "课程表属于整个看板。课程表指令直接用 read_timetable 查现有课程，按用户要求用 execute_add_lesson、"
     "execute_edit_lesson、execute_delete_lesson 写入；修改与删除用查询返回的编号和 revision。"
     "星期一到星期日对应 1 到 7，时间用 24 小时制，支持节次、学期、周次和教师。修改仅作用于看板本地课表。"
@@ -82,6 +104,10 @@ DESK_PROMPT = ("{base}\nexecute 工具在本轮直接写入看板，按执行结
     "整理重点名词时选定对应课件和教材章节，要求子代理核对原文中的中英对照及释义，两项都有出处才收录。"
     "操作台生成的重点名词会自动出现在知识点页的名词解释栏，"
     "查看既有名词用 read_chapter_glossary。"
+    "课件精讲必须用 study_plan 登记 kind=lecture，再派发 study_worker。同一教材章可有多份独立课件，"
+    "按原件分别登记并可并行执行，或一次登记多份。返回已完成时核对具体文件名，不能据此跳过同章其他课件。"
+    "精讲逐页由子代理直接读取原图和文本，无需旧入库识图密钥。失败时报告未完成文件和具体原因，"
+    "不得用入库、写笔记或直接在对话中输出代替正式精讲。"
     "精讲、名词和摘题默认直接读原件。课件拼版 PDF 在登记 study_plan 时自动拆成一页一张。旧版 .ppt/.doc 自动转换，"
     "成功后直接派发，用户也可单独要求 execute_convert_office。"
     "用户明确要求入库或重建索引时可直接执行旧入库能力：课件和普通资料用 execute_ingest_courseware，"
@@ -289,6 +315,8 @@ class Console:
     def __init__(self):
         self.lock = threading.RLock()
         self.threads = OrderedDict()
+        # Serialize registration/conversion, never the actual lecture workers.
+        self.plan_lock = threading.Lock()
         self.active = None
         self.background = ""
 
@@ -324,16 +352,18 @@ class Console:
         if not isinstance(raw, str) or not raw.strip():
             raise ValueError("请输入要发送的指令。")
         desk = not coach and study_coach.enabled() and save_coach is not None
+        planner = desk and values.get("planner") is True
         with config._SETTINGS_LOCK:
-            reason = runtime_ready()
-            if reason:
-                raise ValueError(reason)
-            endpoint = config.console_base_url(config.value_of("CONSOLE_BASE_URL"))
             key = runtime_key()
-            if not key:
-                raise ValueError("请在设置的「操作台」中配置 DeepSeek API 密钥。")
-            options = _runtime_options(desk=desk, coach=coach)
-        prompt = catalog.redact(raw.replace(key, "[已隐藏凭据]"))
+            if not planner:
+                reason = runtime_ready()
+                if reason:
+                    raise ValueError(reason)
+                endpoint = config.console_base_url(config.value_of("CONSOLE_BASE_URL"))
+                if not key:
+                    raise ValueError("请在设置的「操作台」中配置 DeepSeek API 密钥。")
+                options = _runtime_options(desk=desk, coach=coach)
+        prompt = catalog.redact(raw.replace(key, "[已隐藏凭据]") if key else raw)
         with self.lock:
             if self.active is not None:
                 raise ValueError("已有一条操作台指令正在处理。")
@@ -352,6 +382,11 @@ class Console:
             turn = {"id": secrets.token_urlsafe(16), "prompt": prompt, "status": "running", "phase": "startup", "answer": "",
                     "error": "", "activities": [], "thinking": [], "actions": [], "calls": 0,
                     "token": secrets.token_urlsafe(32), "stop": threading.Event(), "runtime_input": SimpleQueue()}
+            if planner:
+                self._proposal(turn,kind="open",target="study_schedule",title=catalog.PAGES["study_schedule"])
+                turn.update(status="done",phase="",token="",answer="选好学科和学习节奏后，我会自动找出课表里的空档。预览确认后，自习会直接写入总览的课程表。")
+                thread["turns"] = [*thread["turns"][-19:], turn]
+                return self._snapshot(thread)
             if coach:
                 turn["coach"] = coach
                 if getattr(coach, "purpose", None) == "review_selftest":
@@ -649,7 +684,13 @@ class Console:
                 task_id = values.get("task_id")
                 if not isinstance(task_id, str) or task_id not in turn["plans"]:
                     raise ValueError("未找到待派发的任务，请使用 study_plan 返回的 task_id。")
-                plan = turn["plans"].pop(task_id)
+                plan = turn["plans"][task_id]
+                task = plan.get("task")
+                if (task and task.kind == "lecture" and any(task.visual_deck(k) for k in task.sources)
+                        and values.get("can_read_images") is not True):
+                    self._activity(turn, plan["label"] + " · 子代理未能启用原图输入")
+                    raise ValueError("当前 Harness 子代理未确认图片输入支持。请在操作台为子代理选择支持图片的模型（如 deepseek-flash），无需配置入库识图密钥。")
+                turn["plans"].pop(task_id)
                 worker_id = secrets.token_urlsafe(12)
                 workers[worker_id] = plan
                 self._activity(turn, plan["label"] + " · 正在派发子代理")
@@ -683,7 +724,7 @@ class Console:
             if plan.get("started"):
                 return {"status": "started", "message": "教材正在按章入库。可在任务进度查看。"}
             self._activity(turn, plan["label"] + "未提交完整成果")
-            return {"status": "incomplete", "message": "子代理未确认结果完整。", "reason": str(values.get("status", "unknown"))}
+            return {"status": "incomplete", "message": plan["label"] + "未通过完整性检查，尚未保存。请核对缺页或工具报错。", "reason": str(values.get("status", "unknown"))}
         finally:
             with self.lock:
                 workers.pop(worker_id, None)
@@ -748,7 +789,16 @@ class Console:
         elif method == "tools/call":
             try:
                 content = self.call_tool(thread, turn, params, invoke, get_tasks, prepare, execute_now)
-                if isinstance(content, bytes):
+                if isinstance(content, LectureRead):
+                    # A single MCP tool result preserves the correspondence even
+                    # when two subagents are reading page 1 of different decks.
+                    blocks = [{"type": "text", "text": self._encode_tool_output(content.metadata, turn, reading=True)}]
+                    for page, data in content.images:
+                        blocks.append({"type": "text", "text": f"{content.metadata['source']} · 课件第 {page} 页原图"})
+                        blocks.append({"type": "image", "mimeType": "image/png",
+                                       "data": base64.b64encode(data).decode("ascii")})
+                    result = {"content": blocks}
+                elif isinstance(content, bytes):
                     result = {"content": [{"type": "image", "mimeType": "image/png", "data": base64.b64encode(content).decode("ascii")}]}
                 else:
                     text = self._encode_tool_output(content, turn, reading=params.get("name") in catalog.CONSOLE_TEXT)
@@ -801,34 +851,51 @@ class Console:
                 with closing(db.connect()) as conn:
                     return study_coach.workbook_options(conn, args)
             if name == "study_plan":
-                with self.lock:
-                    if turn.get("direct_running") or turn.get("planning"):
-                        raise ValueError("请等当前操作或资料准备完成。")
-                    turn["planning"] = True
-                try:
-                    files = args.get("files")
-                    if isinstance(files, list) and any(isinstance(file, str) and file.lower().endswith((".ppt", ".doc"))
-                                                       for file in files):
-                        self._activity(turn, "正在准备旧版 Office 原件")
-                    with closing(db.connect()) as conn:
-                        plan = study_coach.desk_plan(conn, args)
-                finally:
-                    with self.lock:
-                        turn["planning"] = False
-                with self.lock:
+                with self.plan_lock:
                     if turn["stop"].is_set():
                         raise ValueError("本轮指令已停止。")
-                    if saved := turn.get("completed_scopes", {}).get(plan["scope"]):
-                        return {**saved, "already_completed": True}
-                    if any(plan["scope"] == item["scope"] for item in (*turn["plans"].values(), *turn["workers"].values())):
-                        raise ValueError("此章节的任务已登记或正在运行，请沿用原任务。")
-                    task_id = secrets.token_urlsafe(12)
-                    turn["plans"][task_id] = plan
-                    self._activity(turn, plan["label"] + " · " + plan["summary"])
-                    task = plan.get("task")
-                    converted = [source["conversion"] for source in task.sources.values() if source.get("conversion")] if task else []
-                    return {"status": "ready", "task_id": task_id, "task": plan["label"], "next": "study_worker",
-                            **({"converted_sources": converted} if converted else {})}
+                    with self.lock:
+                        if turn.get("direct_running") or turn.get("planning"):
+                            raise ValueError("请等当前操作或资料准备完成。")
+                        if args.get("kind") == "lecture":
+                            turn["lecture_requested"] = True
+                        turn["planning"] = True
+                    try:
+                        files = args.get("files")
+                        if isinstance(files, list) and any(isinstance(file, str) and file.lower().endswith((".ppt", ".doc"))
+                                                           for file in files):
+                            self._activity(turn, "正在准备旧版 Office 原件")
+                        with closing(db.connect()) as conn:
+                            plan = study_coach.desk_plan(conn, args)
+                    finally:
+                        with self.lock:
+                            turn["planning"] = False
+                    with self.lock:
+                        if turn["stop"].is_set():
+                            raise ValueError("本轮指令已停止。")
+                        if saved := turn.get("completed_scopes", {}).get(plan["scope"]):
+                            return {**saved, "already_completed": True}
+                        scope = plan["scope"]
+                        if scope[1:2] == ("lecture",):
+                            for tid, pending in turn["plans"].items():
+                                if pending["scope"] == scope:
+                                    return {"status": "ready", "task_id": tid, "task": pending["label"], "next": "study_worker"}
+                            active = [p["scope"] for p in (*turn["plans"].values(), *turn["workers"].values())]
+                            for other in (*active, *turn.get("completed_scopes", {})):
+                                if other[:2] == scope[:2]:
+                                    overlap = set(scope[2]).intersection(other[2])
+                                    if overlap:
+                                        raise ValueError("本轮已登记、处理中或已完成：" + "、".join(sorted(overlap)) +
+                                                         "。请只登记其余课件文件。")
+                        elif any(scope == item["scope"] for item in (*turn["plans"].values(), *turn["workers"].values())):
+                            raise ValueError("此章节的任务已登记或正在运行，请沿用原任务。")
+                        task_id = secrets.token_urlsafe(12)
+                        turn["plans"][task_id] = plan
+                        self._activity(turn, plan["label"] + " · " + plan["summary"])
+                        task = plan.get("task")
+                        converted = [source["conversion"] for source in task.sources.values() if source.get("conversion")] if task else []
+                        return {"status": "ready", "task_id": task_id, "task": plan["label"], "next": "study_worker",
+                                **({"converted_sources": converted} if converted else {})}
             worker_id = args.get("worker_id")
             with self.lock:
                 plan = turn.get("workers", {}).get(worker_id) if isinstance(worker_id, str) else None
@@ -852,6 +919,12 @@ class Console:
                 self._activity(turn, label + " · 正在定位题目和答案页")
             with coach.lock, closing(db.connect(coach.db_path)) as conn:
                 result = coach.invoke(name, args, conn)
+                if name == "coach_read" and isinstance(coach, study_coach.Task):
+                    images = coach.lecture_images(result)
+                    if images:
+                        pages = "、".join(str(page) for page, _ in images)
+                        self._activity(turn, f"读取课件文字和原图 · {result['name']} · 第 {pages} 页")
+                        return LectureRead(result, images)
             if name in ("coach_read", "coach_stage"):
                 activity = (f"读取 {result['name']} · {args['start']} 起" if name == "coach_read" else
                             f"累计通过核对 {result['total_staged']} 条")
@@ -903,6 +976,7 @@ class Console:
                 raise ValueError("本轮指令已停止或执行入口不可用。")
             if turn.get("direct_running") or turn.get("planning") or turn.get("workers"):
                 raise ValueError("请等已派发的任务或正在执行的操作结束。")
+            _lecture_guard(turn, name)
             if name in ("create_subject", "switch_subject") and turn.get("plans"):
                 raise ValueError("请先完成当前学科已登记的任务，再切换学科。")
             for item in turn["actions"]:

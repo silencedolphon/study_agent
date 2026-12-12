@@ -82,6 +82,7 @@ CONSOLE_TEXT = {
 
 READ = {
     "overview": read("学科总览", "/api/stats"),
+    "study_schedule": read("读取课程表中的自习安排、目标和课程冲突", "/api/timetable/study-schedule"),
     "timetable": read("读取课程表和课程编号、版本，可按学期、周次、星期查询，使用 next_after_id 续读",
                       "/api/timetable", weekday=WEEKDAY, after_id=ID, term={**TEXT, "maxLength": 30}, week=WEEK),
     "timetable_imports": read("读取用户在本机准备的教务课表及导入编号", "/api/timetable/imports"),
@@ -189,6 +190,7 @@ WRITE = {
 }
 
 PAGES = {
+    "study_schedule": "在课程表中安排自习",
     "timetable": "打开总览课程表",
     "timetable_import": "打开教务课表导入",
     "overview": "打开总览", "materials": "打开资料中心", "upload": "打开资料上传或教材入库",

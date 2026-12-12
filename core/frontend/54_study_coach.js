@@ -222,7 +222,7 @@ async function openCoachReader(chapter,kind,start=0,documentId=0,exact=false){
   evPopClose();
   const popup = evPopEl();
   popup.dataset.kpPop = '1';
-  evPopMount(null,`<div class="coach-reader"><div class="ph row"><h2>${esc(output.title)}</h2>
+  evPopMount(null,`<div class="coach-reader"><div class="ph row"><h2>${mdInline(output.title)}</h2>
     <button class="ghost" id="coach-close-reader">关闭</button></div>
     <div class="coach-reader-layout pbody"><aside><nav aria-label="章节目录" id="coach-toc"></nav></aside>
     <article id="coach-reading"></article></div></div>`);
@@ -237,8 +237,8 @@ async function openCoachReader(chapter,kind,start=0,documentId=0,exact=false){
     }
     group.nodes.push(index);
   });
-  const paintToc = group=>group.nodes.map(index=>`<button type="button" class="ghost" data-coach-section="${index}">${esc(sections[index].title)}</button>`).join('')+
-    [...group.children].map(([label,child])=>`<details open><summary>${esc(label)}</summary>${paintToc(child)}</details>`).join('');
+  const paintToc = group=>group.nodes.map(index=>`<button type="button" class="ghost" data-coach-section="${index}">${mdInline(sections[index].title)}</button>`).join('')+
+    [...group.children].map(([label,child])=>`<details open><summary>${mdInline(label)}</summary>${paintToc(child)}</details>`).join('');
   toc.innerHTML=paintToc(groups);
   const drafts = new Map(), revealed=new Set();
   const pageConvention=coachTextbookPageConvention(sections);
@@ -246,7 +246,7 @@ async function openCoachReader(chapter,kind,start=0,documentId=0,exact=false){
     const section = sections[index];
     toc.querySelectorAll('[data-coach-section]').forEach(button=>
       button.setAttribute('aria-current',Number(button.dataset.coachSection)===index?'true':'false'));
-    article.innerHTML=`<h3>${esc(section.title)}</h3>
+    article.innerHTML=`<h3>${mdInline(section.title)}</h3>
       ${coachLessonText(section)}
       ${kind==='selftest' ? `<label>你的答案 <textarea id="coach-attempt" rows="4"></textarea></label>
         <button type="button" class="ghost" id="coach-reveal">对照参考答案</button>
@@ -286,8 +286,24 @@ function coachOutline(section, title){
 
 function coachLectureToc(sections, indices, title){
   const root = {children:[]};
+  const decks = new Map();
+  for (const index of indices){
+    const slide = sections[index].slide;
+    if (slide?.file) decks.set(slide.file, slide.name || slide.file);
+  }
+  const groups = new Map();
   for (const index of indices){
     let branch = root;
+    const section = sections[index];
+    const file = section.slide?.file || section.scope;
+    if (decks.size > 1 && decks.has(file)){
+      if (!groups.has(file)){
+        const group = {file, label:decks.get(file), children:[]};
+        groups.set(file,group);
+        root.children.push(group);
+      }
+      branch = groups.get(file);
+    }
     for (const label of coachOutline(sections[index], title)){
       const last = branch.children.at(-1);
       if (last?.label === label){ branch = last; continue; }
@@ -299,13 +315,13 @@ function coachLectureToc(sections, indices, title){
   }
   const render = nodes => nodes.map(node => {
     if (node.children){
-      if (node.children.length === 1 && !node.children[0].children) return render(node.children);
-      return `<li><details><summary class="mms-node">${esc(node.label)}</summary>
+      if (!node.file && node.children.length === 1 && !node.children[0].children) return render(node.children);
+      return `<li><details><summary class="mms-node">${node.file ? esc(node.label) : mdInline(node.label)}</summary>
         <ul class="mms-kids">${render(node.children)}</ul></details></li>`;
     }
     const section = sections[node.index];
     const title = section.title.replace(/\s*[（(](?:课件)?原页\s*\d+[）)]\s*$/, '');
-    return `<li><button type="button" class="mms-node mms-kp" data-coach-section="${node.index}">${esc(title)}${section.slide
+    return `<li><button type="button" class="mms-node mms-kp" data-coach-section="${node.index}">${mdInline(title)}${section.slide
       ? `<span class="mms-pg">第 ${esc(section.slide.start)} 页</span>` : ''}</button></li>`;
   }).join('');
   return render(root.children);
@@ -352,7 +368,7 @@ function mountCoachLecture(output, sections, start){
     </nav></aside>
     <div class="mmkp-main">
       <div class="ph"><div class="src"><div class="loc" id="coach-point-title"></div>
-        <div class="hdg">${esc(output.title)}</div></div>
+        <div class="hdg">${mdInline(output.title)}</div></div>
         <button class="mmkp-toggle" id="coach-treebtn" aria-expanded="false">目录</button>
         <button type="button" class="ghost" id="coach-exam-btn" aria-controls="mmkp-body">考点聚焦</button>
         <button class="mmkp-teachbtn" id="coach-sidebtn" aria-expanded="false" aria-controls="coach-supplements">名词解释</button>
@@ -360,7 +376,8 @@ function mountCoachLecture(output, sections, start){
       </div>
       <div class="pbody" id="mmkp-body"></div>
       <footer class="pf" id="coach-lecture-footer">
-        <div class="coach-kp-nav"><button class="ghost" id="mmkp-prev">‹ 上一知识点</button>
+        <div class="coach-kp-nav"><button type="button" class="ghost" id="coach-slide-back" hidden></button>
+          <button class="ghost" id="mmkp-prev">‹ 上一知识点</button>
           <button class="ghost" id="mmkp-next">下一知识点 ›</button><span class="pmeta" id="coach-order"></span></div>
         <div class="coach-kp-actions">
           <button class="ghost" id="mmkp-note">记入笔记</button>
@@ -379,6 +396,44 @@ function mountCoachLecture(output, sections, start){
   const get = selector => $(selector,popup);
   const body = get('#mmkp-body'), tree = get('#coach-toc'), sideBody = get('#coach-side-body');
   const treeBtn = get('#coach-treebtn'), sideBtn = get('#coach-sidebtn'), examBtn = get('#coach-exam-btn');
+  const byFile = coachSlideIndex(sections);
+  const trail = [];
+  const back = get('#coach-slide-back');
+  function jump(target,button){
+    const slide=get('#coach-point-slide');
+    trail.push({pos:index,top:body.scrollTop,open:slide?.open ?? showSlide,
+      anchor:[...body.querySelectorAll('[data-slide-page]')].indexOf(button),
+      offset:button.getBoundingClientRect().top-body.getBoundingClientRect().top});
+    showSlide=true;
+    showSide('mm-tree-open',false);
+    paint(target);
+    back.focus({preventScroll:true});
+  }
+  back.onclick=()=>{
+    const previous=trail.pop();
+    if (!previous) return;
+    showSlide=previous.open;
+    paint(previous.pos);
+    const anchor=body.querySelectorAll('[data-slide-page]')[previous.anchor];
+    anchor?.closest('.coach-slide-group')?.querySelector('button[aria-expanded="false"]')?.click();
+    const restore=()=>{
+      if (anchor?.isConnected){
+        body.scrollTop+=anchor.getBoundingClientRect().top-body.getBoundingClientRect().top-previous.offset;
+      } else body.scrollTop=previous.top;
+    };
+    restore();
+    anchor?.focus({preventScroll:true});
+    // 课件图片可能在正文之后才解码，按原链接的可视位置重新对齐一次。
+    const image=get('#coach-slide-preview img');
+    if (image && !image.complete){
+      const top=body.scrollTop;
+      const align=()=>{
+        if (image.isConnected && Math.abs(body.scrollTop-top)<2) restore();
+      };
+      image.addEventListener('load',align,{once:true});
+      image.addEventListener('error',align,{once:true});
+    }
+  };
   function showSide(name, open){
     popup.classList.toggle(name, open);
     treeBtn.setAttribute('aria-expanded', String(popup.classList.contains('mm-tree-open')));
@@ -407,7 +462,10 @@ function mountCoachLecture(output, sections, start){
     get('#mmkp-prev').disabled = seq <= 0;
     get('#mmkp-next').disabled = seq < 0 || seq >= indices.length-1;
     get('#coach-order').textContent = seq >= 0 ? `${seq+1} / ${indices.length}` : '';
-    get('#coach-point-title').textContent = exam ? '考点聚焦' : (section?.title || '本章精讲');
+    get('#coach-point-title').innerHTML = exam ? '考点聚焦' : mdInline(section?.title || '本章精讲');
+    const previous=sections[trail.at(-1)?.pos];
+    back.hidden=!previous;
+    back.textContent=previous?.slide ? `↩ 返回第 ${previous.slide.start} 页` : '↩ 返回记忆清单';
     get('#coach-lecture-footer').hidden = exam || !section;
     examBtn.textContent = exam ? '返回精讲' : '考点聚焦';
     popup.dataset.kp = section?.point_id || '';
@@ -462,6 +520,8 @@ function mountCoachLecture(output, sections, start){
       ${refs.length ? `<details class="kpmore"><summary>引用来源</summary><div class="coach-refs">${coachSourceMarkup(refs)}</div></details>` : ''}
       <div id="mmkp-links" hidden></div><div id="mmkp-noteedit" hidden></div><div id="mmkp-notelist" hidden></div>`;
     bindCoachSources(body);
+    const file=section.slide?.file || section.scope;
+    coachLinkSlides(body.querySelector('.coach-text'),section,sections,byFile.get(file),jump);
     coachLinkTextbookPages(body,output.chapter,pageConvention);
     body.scrollTop=0;
     get('#mmkp-links-btn').textContent = '知识联系';

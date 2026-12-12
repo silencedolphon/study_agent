@@ -74,6 +74,7 @@ async function viewConsole(){
       </section>
       <aside class="card console-tasks" aria-label="运行任务">
         <div class="console-task-head"><h2>任务进度</h2><button type="button" class="ghost" id="console-refresh">刷新</button></div>
+        <div id="console-study-plan"></div>
         <div id="console-tasks"><p class="small muted">正在读取…</p></div>
         <details><summary>可操作的功能</summary><div id="console-catalog"></div></details>
       </aside>
@@ -98,11 +99,12 @@ async function viewConsole(){
   input.value = COACH_PREFILL || sessionStorage.getItem(draftKey) || '';
   COACH_PREFILL = '';
   input.oninput = () => {
+    if (!ready) buttons();
     try { sessionStorage.setItem(draftKey, input.value); }
     catch { sessionStorage.removeItem(draftKey); }
   };
   function buttons(message){
-    send.disabled = !ready || busy || pending;
+    send.disabled = busy || pending || (!ready && !studyIntent(input.value));
     stop.hidden = !busy || turns.at(-1)?.phase === 'saving';
     stop.disabled = pending;
     fresh.disabled = busy || pending;
@@ -133,7 +135,7 @@ async function viewConsole(){
       <article class="console-turn" data-turn-id="${esc(turn.id)}" data-revision="${turn.revision}">
       <div class="console-user">${esc(turn.prompt)}</div>
       <div class="console-reply">
-        <div class="console-reply-head"><strong>DeepSeek</strong><span class="small muted">${esc(CONSOLE_STATES[turn.status] || turn.status)}</span></div>
+        <div class="console-reply-head"><strong>${turn.actions.some(a=>a.target==='study_schedule')?'学习助手':'DeepSeek'}</strong><span class="small muted">${esc(CONSOLE_STATES[turn.status] || turn.status)}</span></div>
         ${turn.answer ? `<div class="console-reply-text">${consoleMarkdown(turn.answer)}</div>` : ''}
         ${turn.error ? `<p class="console-error">${esc(turn.error)}</p>` : ''}
         ${turn.thinking?.length ? `<details class="console-trace"><summary>DeepSeek 思考</summary>
@@ -156,6 +158,11 @@ async function viewConsole(){
     const editing = focus?.closest('[data-question-form]');
     const articles = new Map([...log.querySelectorAll('.console-turn')].map(node=>[node.dataset.turnId,node]));
     const last = turns.at(-1);
+    if(last?.status==='done' && last.actions.some(a=>a.target==='study_schedule') &&
+        sessionStorage.getItem(key+':planner')!==last.id && !$('#modal').classList.contains('on')){
+      sessionStorage.setItem(key+':planner',last.id);
+      openStudyPlanner(last.prompt);
+    }
     const reveal = follow && last?.answer?.length > 4000 &&
       !articles.get(last.id)?.querySelector('.console-reply-text');
     if (turns.length){
@@ -305,6 +312,7 @@ async function viewConsole(){
       if (target === 'settings') return openSettings();
       if (target === 'guide') return startUserGuide();
       if (target === 'document') return openDoc(Number(button.dataset.docId));
+      if (target === 'study_schedule') return openStudyPlanner();
       if (target === 'timetable_import') return openTimetableImport();
       if (target === 'timetable'){
         await go('overview');
@@ -353,11 +361,12 @@ async function viewConsole(){
     finally { pending = false; if (current()) { poll(); refreshTasks(); } }
   };
   async function sendPrompt(prompt){
-    if (busy || pending || !ready) return toast('请等待当前操作结束或检查 DeepSeek Harness 状态。');
+    const planner=!attachments.length && studyIntent(prompt);
+    if (busy || pending || (!ready&&!planner)) return toast('请等待当前操作结束或检查 DeepSeek Harness 状态。');
     pending = true;
     buttons('正在发送…');
     try {
-      const data = await consolePost('start', {subject, thread, prompt, attachments});
+      const data = await consolePost('start', {subject, thread, prompt, attachments, planner});
       thread = data.thread;
       sessionStorage.setItem(key, thread);
       attachments = [];
@@ -369,7 +378,7 @@ async function viewConsole(){
       if (!current()) return;
       turns = data.turns;
       threadRevision = data.revision;
-      busy = true;
+      busy = turns.at(-1)?.status === 'running';
       draw();
     } catch(e){ if (current()) toast(e.message); }
     finally { pending = false; if (current()) poll(); }
@@ -421,7 +430,7 @@ async function viewConsole(){
   }
   buttons();
   draw();
-  await Promise.all([poll(), refreshTasks(),api('/api/study-coach/options').then(data=>{
+  await Promise.all([poll(), refreshTasks(), mountStudySchedule(),api('/api/study-coach/options').then(data=>{
     if(!current()) return;
     desk=!!data.enabled;
     emptyLibrary=desk&&!data.chapters.length;

@@ -39,7 +39,7 @@ _PAGE_TOOLS = {
                                {"source": {"type": "string"}, "offset": {"type": "integer", "minimum": 0}}, ("source",)),
     "coach_question_inventory": ("核对本章原件印刷题号，列出尚未入库的题与原页。处理续跑时使用",
                                  {"source": {"type": "string"}, "offset": {"type": "integer", "minimum": 0}}, ("source",)),
-    "coach_read": ("读来源的连续页、段或教材切块，每次 1–4 个。若有 next_offset，先从该页段的偏移续读",
+    "coach_read": ("读来源的连续页、段或教材切块，每次 1–4 个。课件精讲自动附对应的原始页图。若有 next_offset，先从该页段的偏移续读",
                    {"source": {"type": "string"}, "start": {"type": "integer", "minimum": 1},
                     "count": {"type": "integer", "minimum": 1, "maximum": 4},
                     "continuation_of": {"type": "integer", "minimum": 1, "description": "跨页题或答案的已读相邻页"},
@@ -63,7 +63,7 @@ _PAGE_TOOLS = {
                                   "reason": {"type": "string", "maxLength": 200}},
                                   "required": ["id"], "additionalProperties": False},
                                   "minItems": 1, "maxItems": 15}}, ("items",)),
-    "coach_picture": ("查看已读取的 PDF 页图，用于核对课件图表、定位题干或答案的图表裁片",
+    "coach_picture": ("查看已读取的 PDF 或 PPTX 页图，用于核对课件图表、定位题干或答案的图表裁片",
                       {"source": {"type":"string"}, "page": {"type":"integer", "minimum":1}}, ("source","page")),
     "coach_exam_method": ("读取 Personal Study Coach 的备考与考点研判参考", {}, ()),
     "coach_stage": ("提交一批草稿条目。字段以运行说明为准，先读对应原始材料",
@@ -211,7 +211,7 @@ def desk_tools():
                           {"q":{"type":"string"},"offset":{"type":"integer","minimum":0}}, ()),
         "study_workbook": ("盘点 PDF 习题集的原书章节、题答位置与同名教材章节。摘习题集前使用",
                            {"file": {"type":"string"}, "offset": {"type":"integer","minimum":0}}, ("file",)),
-        "study_plan": ("登记一章的子代理任务。kind 可用 textbook、lecture、terms、questions、workbook、exam、selftest。workbook 填单份原件与原书章号",
+        "study_plan": ("登记一章的子代理任务。同章不同课件可分别登记 lecture，也可一起传入 files。kind 可用 textbook、lecture、terms、questions、workbook、exam、selftest。workbook 填单份原件与原书章号",
                         {"kind": {"type":"string"}, "chapter": {"type":"string"}, "files": {"type":"array","items":{"type":"string"}},
                          "workbook_chapter": {"type":"integer", "minimum":1},
                          "summary": {"type":"string","description":"公开显示的材料选择与简短工作计划"}}, ("kind", "summary")),
@@ -279,8 +279,8 @@ _TASK_POLICY = (
 )
 _TASK_TEMPLATE = "使用 Personal Study Coach 为《{chapter}》生成 {feature}。{policy}\n{instructions}\n{schema}"
 _LECTURE_PROMPT = """按课件页序精讲，用教材补足看懂课件所需的定义、前提、机制、推导、例题和适用条件。假设读者第一次学这个知识点。先讲它解决什么问题，再逐项追问：为什么会这样，为什么要满足这个条件，从这一步到下一步依据什么，条件变了会怎样？对机制交代触发条件、中间环节及其因果联系，直到能解释可观察结果。对公式写清符号、起点、使用的原理和关键变换，并说明结论在哪些条件下成立。对可能混淆的概念，举一个短例、反例或对照，指明判断依据。以实际知识点需要的深度讲解。
-对课件和教材没有直接给出、但可由已知内容推出的结论，标为「推导」或「拓展解释」，逐步呈现读者可以复核的前提、依据、中间步骤和结论。证据不足或存在例外时说清适用范围和不确定处。不能只重复幻灯片、罗列结论、用「显而易见」跳过关键步骤，或将推导出的表述归为教材原话。每写完 1–3 节就提交这批，然后继续。"""
-_LECTURE_MEMORY_PROMPT = """每份课件的全部页面讲解完成后，另写一节「记忆清单」，放在这份课件精讲末尾。回顾该份精讲涉及的全部内容，提炼所有值得闭卷回忆、常考或容易混淆的要点。逐条给出可自查的具体表述，包括关键条件、顺序、区别或例外。可用短问短答、对照表或编号步骤。学科决定清单内容，例如药理学的药名、靶点或机制、适应症、不良反应与代表药物；药物化学的结构、药效团和构效关系；生理学的触发条件、过程、调节和结果；涉及计算时还应列公式、符号、单位及适用条件。只选择本份课件讲到且有依据的内容，重要术语和条件写完整。"""
+对课件和教材没有直接给出、但可由已知内容推出的结论，标为「推导」或「拓展解释」，逐步呈现读者可以复核的前提、依据、中间步骤和结论。证据不足或存在例外时说清适用范围和不确定处。不能只重复幻灯片、罗列结论、用「显而易见」跳过关键步骤，或将推导出的表述归为教材原话。引用本课件其他页面的知识点时，按已读取的课件原页编号在相应句旁注明「课件第 12 页」这样的明确页码，多页分列。不要只写“上文”“前面讲过”，不要将教材、习题集或其他课件的页码当成本课件页码。标题中的公式请用单个美元符号成对包围。每写完 1–3 节就提交这批，然后继续。"""
+_LECTURE_MEMORY_PROMPT = """每份课件的全部页面讲解完成后，另写一节「记忆清单」，放在这份课件精讲末尾。回顾该份精讲涉及的全部内容，提炼所有值得闭卷回忆、常考或容易混淆的要点。逐条给出可自查的具体表述，包括关键条件、顺序、区别或例外。可用短问短答、对照表或编号步骤。学科决定清单内容，例如药理学的药名、靶点或机制、适应症、不良反应与代表药物；药物化学的结构、药效团和构效关系；生理学的触发条件、过程、调节和结果；涉及计算时还应列公式、符号、单位及适用条件。只选择本份课件讲到且有依据的内容，重要术语和条件写完整。每条要点、每行表格和独立公式旁都要写对应的本课件原页，如「课件第 12 页」。多页依据分别注明，逐条核对页码与实际讲解内容，不能只在末尾列出引用。教材页码另标「教材印刷页」，不得编造无法核实的页码。"""
 _EXAM_PROMPT = """先完成题库拟答阶段，再读取并分析题库里的实际题目及选定材料。区分原文答案、AI 参考答案和无法可靠拟答的题。AI 参考答案用于理解解法和所考知识，引用时标「AI 参考答案」，考试范围、题目频次和教师要求应依据实际资料。按本次考试范围、独立历年卷、作业和课堂测验分类，给出 P0/P1/P2、代表题型、依据和训练方式。未指定考试范围、缺少历年真题或存在无法拟答的题时交代样本局限，样本频次与推断分列，不编概率。"""
 _EXAM_ANSWERS_PROMPT = """调用 coach_sources 后，先用 coach_exam_answer_batch 领取本章没有原文或现存 AI 参考答案的原题。逐题按题干、选项、所附数据和可核对的课程资料拟写参考答案。选择题给选项及依据，计算题给公式、关键步骤及有单位的结果，主观题按问给答题要点。保留限定条件，只讨论题面中的学科知识。将整批用 coach_save_exam_answers 提交，逐题提供原 id、solvable=true、answer（最多 700 字）及 0 到 1 之间且大于 0 的 confidence。有必要的图表、公式或选项无法确认时，填 solvable=false 和具体缺失的 reason。核对每批工具反馈并修正拒收，继续领取下一批，直到工具显示 remaining=0，再用 coach_list_questions 按次序读取题库，开始考点研判。"""
 _EXAM_TAGS_PROMPT = """读取原题时，为 needs_exam_tag=true 的题确定最主要的具体考法。结合题干与可信答案，以本章考点研判中的同一知识结构命名。相同考法尽量复用 tag_labels 中已有标签或本轮先前提交的名称，避免同义标签和仅按题型命名。每个标签须为 4–10 字、包含中文、无标点与题号，例如「受体竞争拮抗」「清除率计算」「静息电位形成」。用 coach_save_exam_tags 分批提交原 id 和 tag。题意不足以确认考查对象时给具体 reason。逐页读取并处理，直到 remaining_tags=0 或标签提交返回 remaining=0。复习者可以按这些考点和题型筛选原题。"""
@@ -332,6 +332,12 @@ def desk_plan(conn, args):
     task.require_question_coverage = task.kind == "questions"
     label = f"{KINDS[task.kind]} · {task.title}"
     scope = (task.chapter, task.kind)
+    if task.kind == "lecture":
+        # Turn state already belongs to one subject. Compare normalized files,
+        # not transient f1/f2 identifiers, reference books or input order.
+        decks = [s for s in task.sources.values() if s["category"] == "课件"]
+        scope += (tuple(sorted(s["file"] for s in decks)),)
+        label += " · " + "、".join(s["name"] for s in decks)
     if workbook:
         label = f"{task.sources['f1']['name']} · 原书第 {source_number} 章 → {task.title}"
         scope = ("workbook", task.sources["f1"]["file"], source_number)
@@ -648,7 +654,7 @@ class Task:
             schema = prompt_settings.get("coach_question_sources", _QUESTION_SOURCE_PROMPT) + "\n" + schema
         if self.integrated and self.kind == "lecture":
             schema += ' 每节另附 outline 字符串数组表示章节内的完整主题路径，深度随知识结构决定。每张课件页独立一节：字段 slide={source,start} 指定实际阅读的课件页；正文只精讲该页，相关教材与考法放到这页说明。按课件原先页序提交。'
-            schema += ' 多张幻灯片拼在一页的课件会拆成单张。使用拆开后的页号；对文字不足或含重要图表的页调用 coach_picture 核对。'
+            schema += ' 多张幻灯片拼在一页的课件会拆成单张。使用拆开后的页号。coach_read 按顺序同时提供文本和 PDF/PPTX 原页图，逐页直接看图，不要把文字层当成全部信息。对曲线、图例、表格、公式和纯图页核实图中条件与结论。需要放回上下文时可调用 coach_picture。若出现 image unavailable 或图片缺失，重新读取单页，仍不可用时明确报告文件、页码及工具原因，禁止猜图、调用入库识图或改存笔记。'
         if self.integrated and self.kind == "questions":
             schema += ' 遇到图、表或纯图题时，用 coach_picture 核对题干及答案原图。提交 figures 或 answer_figures 数组，每项为 {page,kind,bbox}，kind 取 image 或 table，bbox 为观看原页时左上和右下坐标 [x0,y0,x1,y1]（0–1 归一化）。当答案文字不全或不能从文字确定起止时，核对原图，并在答案涉及的每页用 answer_figures 保存从题号到下一题之前的完整原文裁片。按题号匹配所有跨页内容。'
         if self.require_question_coverage:
@@ -693,6 +699,28 @@ class Task:
                      or self.kind == "exam")
                 and (name not in ("coach_locate_questions", "coach_question_inventory") or self.require_question_coverage)]
 
+    def visual_deck(self, key):
+        src = self.sources[key]
+        return (self.integrated and self.kind == "lecture" and src["category"] == "课件"
+                and src["kind"] in ("pdf", "pptx"))
+
+    def lecture_images(self, result):
+        """Render the same versioned slides used by the reader, without an API call."""
+        key = result["source"]
+        if not self.visual_deck(key):
+            return []
+        images = []
+        for row in result["units"]:
+            page = row["unit"]
+            ref = self._ref(key, page, page)
+            try:
+                data = source_pdf_page(ref["file"], page, ref["version"], raw_dir=self.raw_dir)
+            except (OSError, ValueError, RuntimeError) as exc:
+                raise ValueError(f"{ref['name']} 第 {page} 页原图读取失败：{exc}。请重读该页，勿改用资料入库。") from exc
+            images.append((page, data))
+        self.picture_checked.update((key, page) for page, _ in images)
+        return images
+
     def _file_pages(self, key, start, stop):
         source = self.sources[key]
         path = source["path"]
@@ -706,7 +734,7 @@ class Task:
                 for page in range(start, min(stop, total) + 1):
                     if page not in cache:
                         text = document[page - 1].get_text(sort=True)
-                        if len(text.strip()) < 20:
+                        if len(text.strip()) < 20 and not self.visual_deck(key):
                             ocr = extract.ocr_pdf_pages(path, [page])
                             text += "\n" + "\n".join(b.text for b in ocr.blocks)
                         cache[page] = text.strip()
@@ -1255,6 +1283,9 @@ class Task:
                     page = self._ref(slide.get("source"), slide.get("start"), slide.get("start"))
                     if self.sources[page["source"]]["category"] != "课件":
                         raise ValueError("页面精讲必须定位到课件原件。")
+                    if (self.visual_deck(page["source"]) and
+                            (page["source"], page["start"]) not in self.picture_checked):
+                        raise ValueError("尚未取得这一页的原图，请先用 coach_read 重新读取该课件页。")
                     clean.update(slide=page, outline=rank)
                 if self.kind == "selftest":
                     clean["answer"] = _bounded_text(item.get("answer"), 5000)
@@ -1412,6 +1443,8 @@ class Task:
         raise ValueError("当前任务没有这个工具。")
 
     def commit(self, conn):
+        if self.integrated and self.kind == "lecture" and not self.finished:
+            raise ValueError("逐页精讲和记忆清单尚未通过完整性核对，不覆盖现有讲义。")
         if not self.staged and not (self.kind == "questions" and self.finished):
             raise ValueError("本轮没有通过核对的成果可保存。")
         if self.raw_dir != Path(config.RAW_DIR).resolve() or self.db_path != Path(config.DB_PATH):
