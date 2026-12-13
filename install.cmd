@@ -35,7 +35,7 @@ set "EMBED_MODEL_DIR=%KB_HOME%\models\bge-small-zh-v1.5"
 if errorlevel 1 goto :failed
 type nul > ".runtime\windows-installed"
 if errorlevel 1 goto :failed
-echo Study Agent v1.0 is ready. Run start.cmd to open http://127.0.0.1:1037/.
+echo Study Agent v1.1.0 is ready. Run start.cmd to open http://127.0.0.1:1037/.
 pause
 exit /b 0
 :failed

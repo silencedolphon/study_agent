@@ -13,10 +13,11 @@ def default_data_dir() -> Path:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="学习看板 Study Agent v1.0")
-    parser.add_argument("--version", action="version", version="Study Agent 1.0.1")
+    parser = argparse.ArgumentParser(description="学习看板 Study Agent v1.1.0")
+    parser.add_argument("--version", action="version", version="Study Agent 1.1.0")
     parser.add_argument("--data-dir", type=Path, default=default_data_dir(), help="学习看板数据目录")
     parser.add_argument("--no-open", action="store_true", help="启动时不打开浏览器")
+    parser.add_argument("--no-example", action="store_true", help="首次启动时使用空白资料库")
     args = parser.parse_args()
     data_dir = args.data_dir.expanduser().resolve()
     data_dir.mkdir(parents=True, exist_ok=True)
@@ -32,6 +33,8 @@ def main() -> int:
 
     from tools import dashboard
     argv = ["--host", "127.0.0.1", "--port", "1037"]
+    if args.no_example:
+        argv.append("--no-example")
     if args.no_open:
         argv.append("--no-open")
     return dashboard.main(argv)

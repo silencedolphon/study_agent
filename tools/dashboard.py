@@ -90,7 +90,7 @@ from core import textbook_kp as textbook_kp_mod  # noqa: E402
 from core import textbook_batch as textbook_batch_mod  # noqa: E402
 from core import deck_chapter as deck_chapter_mod  # noqa: E402
 from core import question_bank, question_exam_tags  # noqa: E402
-from core import prompt_settings  # noqa: E402
+from core import prompt_settings, starter  # noqa: E402
 from core import knowledge_links as knowledge_links_mod  # noqa: E402
 from core import knowledge_links_ai as knowledge_links_ai_mod  # noqa: E402
 from core import pipeline_pool as pool_mod  # noqa: E402
@@ -2853,7 +2853,10 @@ def _review_err(what, e):
 def api_review_coursewares(conn):
     """复习页课件卡数据：有 KP 产物的课件 + 自测状态 + 名词数 + 映射章节。"""
     try:
-        items = _review_mod().list_courseware_reviews(conn)
+        items = review_selftest.overview(conn) if study_coach.enabled() else []
+        legacy = _review_mod().list_courseware_reviews(conn)
+        titles = {row["title"] for row in items}
+        items.extend(row for row in legacy if row["title"] not in titles)
     except Exception as e:  # noqa: BLE001
         return _review_err("读不到复习课件列表", e)
     return {"ok": True, "items": items if isinstance(items, list) else []}
@@ -5257,6 +5260,7 @@ def api_firstrun(conn):
     return {
         "docs": n,
         "empty": n == 0,
+        "example": starter.find_example(conn) if n else None,
         "credential": credential,
         "raw_dir": str(config.RAW_DIR),
         "db_path": str(config.DB_PATH),
@@ -5570,7 +5574,22 @@ def api_mistakes(conn):
 
 
 def api_notes(conn):
-    return {"notes": study.list_notes()}
+    notes = study.list_notes()
+    titles = {}
+    if study_coach.db_has_outputs(conn):
+        ids = {int(n["doc_id"]) for n in notes if str(n.get("kp_id")).startswith("coach-")
+               and str(n.get("doc_id")).isdigit()}
+        for doc_id in ids:
+            row = conn.execute("SELECT payload FROM study_coach_outputs WHERE document_id=? AND kind='lecture'",
+                               (doc_id,)).fetchone()
+            if row:
+                for section in json.loads(row[0]):
+                    titles[str(doc_id), study_coach.point_id(section)] = section.get("title")
+    for note in notes:
+        name = titles.get((str(note.get("doc_id")), note.get("kp_id")))
+        if name:
+            note["kp_name"] = name
+    return {"notes": notes}
 
 
 def api_note(name):
@@ -7779,12 +7798,19 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description='学习看板（本地 Web UI）')
     ap.add_argument('--port', type=int, default=1037)
     ap.add_argument('--host', default='127.0.0.1')
+    ap.add_argument('--no-example', action='store_true', help='首次启动不导入示例课')
     ap.add_argument('--no-open', action='store_true', help='不要自动打开浏览器')
     args = ap.parse_args(argv)
 
     subj = subjects_mod.restore()
     config.ensure_dirs()
 
+    if not args.no_example:
+        try:
+            if starter.install_example():
+                print("[示例课程] 已在默认学科导入等差数列示例。", flush=True)
+        except Exception as error:
+            print(f"[示例课程] 自动导入失败，可在总览手动导入 examples/starter.zip。{error}", file=sys.stderr)
     hooks = config.install_hooks()
     print(f"[设置中心] 运行时钩子：{hooks.get('installed') or '已装过'}"
           f"  配置文件 {config.SETTINGS_FILE}", flush=True)

@@ -13,6 +13,7 @@ function uiRestoreScroll(){
   // 所以分几次重试，等内容/图片把高度撑起来后再落到目标位置。
   let tries = 0;
   const apply = () => {
+    if (GUIDE.active) return; // 跟随指南时，滚到当前步骤，不恢复上次浏览位置。
     try { window.scrollTo(0, y); } catch(e){}
     const cur = window.scrollY || document.documentElement.scrollTop || 0;
     if (Math.abs(cur - y) > 8 && tries < 5){
@@ -182,6 +183,7 @@ async function viewNotes(){
   const kpNames = {};
   await Promise.all([...byDoc.keys()].filter(Boolean).map(async did => {
     try {
+      if (byDoc.get(did).every(n=>!n.kp_id || n.kp_name)) return;
       const mm = await api('/api/mindmap?doc_id=' + encodeURIComponent(did));
       Object.assign(kpNames, noteKpNamesFromTree(mm.tree || []));
     } catch(e){ /* 名字拿不到不影响按 kp_id 分组 */ }
@@ -205,7 +207,7 @@ async function viewNotes(){
     });
     const kpHtml = kpIds.map(kid => {
       const ns = byKp.get(kid);
-      const kpName = kid ? (kpNames[kid] || ('知识点 ' + kid)) : '未绑定知识点';
+      const kpName = kid ? (ns[0].kp_name || kpNames[kid] || (kid.startsWith('coach-') ? '讲义知识点' : '知识点 ' + kid)) : '未绑定知识点';
       const rows = ns.map(n => noteRowHtml(n)).join('');
       return `<details class="nt-kp" data-search="${esc(((kid ? kpName : '未绑定') + ' ' + ns.map(x => (x.title || '') + ' ' + (x.source_label || '')).join(' ')).toLowerCase())}">
         <summary>${kid ? '🔗 ' : ''}${esc(kpName)} · ${ns.length} 篇</summary>

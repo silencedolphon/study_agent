@@ -199,7 +199,7 @@ PAGES = {
     "term_edit": "打开名词解释编辑",
     "knowledge_links": "打开知识点关联分析", "preview": "打开教材预习",
     "review": "打开复习和自测", "assistant": "打开问答", "notes": "打开笔记",
-    "mistakes": "打开错题", "settings": "打开设置", "guide": "开始新手指引",
+    "mistakes": "打开错题", "settings": "打开设置", "guide": "打开使用指南",
 }
 
 CATALOG = [

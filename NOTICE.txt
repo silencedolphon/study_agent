@@ -1,4 +1,4 @@
-Study Agent 1.0.0
+Study Agent 1.1.0
 Copyright (c) 2026 潜声海豚
 
 本项目自己的源码采用 MIT License，见 LICENSE。

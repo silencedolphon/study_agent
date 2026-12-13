@@ -66,12 +66,27 @@ async function loadFirstrun(force){
   renderFirstrun();
   return FIRST;
 }
+function exampleDismissed(){
+  try { return localStorage.getItem('study-example:hidden')==='1'; } catch { return false; }
+}
+function dismissExample(){
+  try { localStorage.setItem('study-example:hidden','1'); } catch {}
+  $('#fr-example')?.remove();
+}
 function renderFirstrun(){
   const box = $('#firstrun');
   if (!box || !FIRST) return;
   const d = FIRST, out = [];
   // ① 没配密钥：说清"哪几条管线不可用 + 去哪填"，并明说离线功能不受影响
-  if (!(d.credential && d.credential.ok)) {
+  if (d.example && !exampleDismissed() && ['overview','console'].includes(CURRENT)) {
+    out.push(`<div class="fr" id="fr-example">
+      <div><h3>示例课 · 小讲堂一共能坐多少人？</h3>
+      <div class="frbody">跟着指南读等差数列精讲，查名词、看考点，再做一道题。无需密钥。</div></div>
+      <div class="fr-actions"><button class="act" onclick="guideStart('sample')">体验示例课 →</button>
+        <button class="ghost" onclick="subjNewDialog()">新建学科</button>
+        <button class="ghost" aria-label="收起示例提示" title="可从使用指南重新进入" onclick="dismissExample()">×</button></div>
+    </div>`);
+  } else if (!d.example && !(d.credential && d.credential.ok)) {
     out.push(`<div class="fr warn" id="fr-nokey">
       <div><h3>想用 AI 问答？</h3><div class="frbody">添加模型密钥后即可使用；资料浏览和本地检索已经可以使用。</div></div>
       <button class="ghost" onclick="openSettings('console')">去设置</button>
@@ -80,8 +95,9 @@ function renderFirstrun(){
   // ② 库是空的：给"先做这三步"，并直接给一个能点的入口
   if (d.empty) {
     out.push(`<div class="fr" id="fr-empty">
-      <div><h3>从一份课件开始</h3><div class="frbody">添加资料并入库，就能搜索内容、查看出处。</div></div>
-      <button class="act" onclick="go('docs')">添加资料</button>
+      <div><h3>先添加一本教材</h3><div class="frbody">按章入库后，就可以结合课件生成精讲、摘题和自测。</div></div>
+      <button class="ghost" onclick="guideStart('quick')">跟着指南做</button>
+      <button class="act" onclick="DOCS_TAB='main';go('docs')">添加资料</button>
     </div>`);
   }
   box.innerHTML = out.join('');
@@ -120,6 +136,7 @@ async function go(name){
   UI_PERSIST.holdUntil = Math.max(UI_PERSIST.holdUntil || 0, Date.now() + 2000);
   uiRestoreScroll();
   await uiRestorePopup();
+  if (CURRENT === name) guideViewReady();
   // 切页后恢复进度条：入库可能跑十几分钟，用户中途刷新或切走再回来，
   // 不该失去"它还在跑"的反馈（后端状态还在，问一句就知道）。
   if (!_progTimer) {

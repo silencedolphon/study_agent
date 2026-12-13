@@ -396,4 +396,4 @@ function shareImportResult(result, retry){
   $('#share-complete').onclick = () => { closeModal(); if (CURRENT === 'overview') void go('overview'); };
 }
 
-go('assistant');
+loadFirstrun().then(info=>go(info?.example && !exampleDismissed() ? 'overview' : 'assistant'));

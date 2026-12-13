@@ -60,7 +60,7 @@ async function openSettings(tab='appearance'){
     <header class="settings-heading">
       <h2 id="settings-title">设置</h2>
       <div class="settings-heading-actions">
-        <button type="button" class="text-btn" data-settings-guide>新手指引</button>
+        <button type="button" class="text-btn" data-settings-guide>使用指南</button>
         <button type="button" class="ghost" data-settings-close autofocus>关闭</button>
       </div>
     </header>

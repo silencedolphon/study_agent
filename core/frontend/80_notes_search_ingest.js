@@ -68,7 +68,7 @@ async function openNote(name){
 
       ${canJump ? `<button class="act" id="note-jump">跳到知识点窗口（${
 
-        esc(n.kp_id)}）</button>` : ''}
+        esc(String(n.kp_id).startsWith('coach-') ? '课件精讲' : n.kp_id)}）</button>` : ''}
 
       <button class="ghost" onclick="closeModal()">关闭</button></div>`);
 

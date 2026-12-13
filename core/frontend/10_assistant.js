@@ -478,7 +478,9 @@ async function viewAssistant(){
       </div>
     </div>`).join('');
 
-  const samples = ['阿司匹林的作用机制是什么','GABA 受体分布在哪里',
+  const samples = FIRST?.example
+    ? ['第 8 排为什么只加 7 次？','公差可以是负数吗？','等差数列求和为什么要除以二？']
+    : ['阿司匹林的作用机制是什么','GABA 受体分布在哪里',
                    '抗高血压药分几类'];
 
   $('#view').innerHTML = `
@@ -603,7 +605,7 @@ function evPopOutside(e){
   if (!EVPOP || EVPOP.contains(e.target)) return;
   // A modal editor may sit above the knowledge-point popup. This listener runs
   // in capture phase, so modal clicks cannot reach EVPOP's stopPropagation.
-  if (e.target && e.target.closest && e.target.closest('.modal.on')) return;
+  if (e.target && e.target.closest && e.target.closest('.modal.on, #guide-layer, #guide-hub, #guide-btn')) return;
   // task-33：点顶部页签是"切页"，不是"主动关窗"——先把弹窗收起来，
   // 但保留参数，回到该页签时自动放回来（主动关/评分的清空见 evPopClose/closeModal）。
   const nav = e.target && e.target.closest ? e.target.closest('#nav') : null;

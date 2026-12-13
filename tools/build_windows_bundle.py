@@ -14,7 +14,7 @@ import zipfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
-PACKAGE = "study_agent-v1.0"
+PACKAGE = "study_agent-v1.1.0"
 PYTHON_ARCHIVE = "cpython-3.13.18+20261208-x86_64-pc-windows-msvc-install_only_stripped.tar.gz"
 PYTHON_URL = (
     "https://github.com/astral-sh/python-build-standalone/releases/download/20261208/"

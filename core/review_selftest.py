@@ -134,6 +134,27 @@ def _course_view(course):
     return {key: value for key, value in course.items() if key not in ("points", "files", "chapters")}
 
 
+def overview(conn):
+    """Use the same lecture points and latest completed score as the review tab."""
+    if not study_coach.db_has_outputs(conn):
+        return []
+    result = []
+    for course in catalog(conn)["courses"]:
+        if not course["point_count"]:
+            continue
+        latest = None
+        if _has_attempts(conn):
+            latest = conn.execute(
+                """SELECT score FROM review_selftest_attempts
+                WHERE course_id=? AND status='done' ORDER BY completed_at DESC,rowid DESC LIMIT 1""",
+                (course["id"],)).fetchone()
+        result.append({"doc_id": course["document_id"], "title": course["title"],
+                       "n_kps": course["point_count"],
+                       "selftest": {"exists": latest is not None,
+                                    "familiarity": latest[0] / 100 if latest else 0}})
+    return result
+
+
 def catalog(conn):
     courses = [_course_view(course) for course in _courses(conn).values()]
     return {"courses": sorted(courses, key=lambda row: (not row["point_count"], row["title"].casefold(), row["id"]))}
