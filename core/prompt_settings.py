@@ -123,6 +123,7 @@ _GROUPS = (
     )),
     ("coach_lecture", "课件精讲", (
         _constant("coach_lecture", "课件精讲", "study_coach", "_LECTURE_PROMPT"),
+        _constant("coach_math", "公式与单位排版（精讲、名词、考点共用）", "study_coach", "_COACH_MATH_PROMPT"),
         _constant("coach_lecture_citations", "精讲的教材溯源", "study_coach", "_LECTURE_TEXTBOOK_CITATIONS"),
         _constant("coach_lecture_memory", "课件末尾的记忆清单", "study_coach", "_LECTURE_MEMORY_PROMPT"),
     )),

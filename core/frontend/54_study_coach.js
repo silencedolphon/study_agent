@@ -1,3 +1,82 @@
+// Coach documents already carry explicit TeX. Keep OCR heuristics out of both
+// the Markdown token pass and the text renderer (including titles and tables).
+const COACH_MD = window.markdownit({html:false, breaks:true, linkify:false});
+COACH_MD.use(texmath, {engine:window.katex, delimiters:['dollars','brackets']});
+COACH_MD.renderer.rules.link_open = STUDY_MD.renderer.rules.link_open;
+COACH_MD.renderer.rules.image = STUDY_MD.renderer.rules.image;
+
+// texmath's single-dollar regexp skips a closing dollar after a TeX space
+// and can consume the next formula. Stop at the first unescaped delimiter.
+COACH_MD.inline.ruler.before('math_inline_double', 'coach_inline_math', (state, silent) => {
+  const {src, pos, posMax} = state;
+  const bracket = src.startsWith('\\[', pos);
+  if (!bracket && src[pos] !== '$') return false;
+  const open = bracket ? '\\[' : src[pos+1] === '$' ? '$$' : '$';
+  const close = bracket ? '\\]' : open;
+  const start = pos + open.length;
+  for (let end = start; end < posMax; end++) {
+    if (open === '$' && src[end] === '\n') break;
+    if (src.startsWith(close, end) && end + close.length <= posMax) {
+      const latex = src.slice(start, end);
+      if (!latex.trim()) break;
+      // An unmatched opener in prose must not steal a later "$V$".
+      if (open === '$' && /\s$/.test(latex) && !latex.endsWith('\\ ') &&
+          /^\$[^\s$][^$\n]*\$/.test(src.slice(end, posMax))) break;
+      if (!silent) {
+        const token = state.push(open === '$' ? 'math_inline' : 'math_inline_double', 'math', 0);
+        token.content = latex;
+        token.markup = open;
+      }
+      state.pos = end + close.length;
+      return true;
+    }
+    if (src[end] === '\\' && src[end+1] !== '\n') end++;
+  }
+  // Consume just the unmatched marker, without falling through to texmath.
+  if (!silent) state.pending += open;
+  state.pos = start;
+  return true;
+});
+
+function coachMathToken(tokens, index) {
+  const token = tokens[index];
+  const display = token.type !== 'math_inline';
+  const escape = COACH_MD.utils.escapeHtml;
+  const render = latex => window.katex.renderToString(latex, {
+    displayMode:display, trust:false, strict:'ignore', throwOnError:true, maxExpand:1000
+  });
+  let result;
+  try {
+    result = render(token.content);
+  } catch (error) {
+    // Some old JSON outputs doubled every command backslash. Retry only
+    // rejected inputs made entirely of doubled commands, never row breaks.
+    const source = token.content;
+    if (/\\\\[a-zA-Z]/.test(source) && !/\\\\(?:begin|end)\b/.test(source) &&
+        !source.replace(/\\\\(?=[a-zA-Z])/g, '').includes('\\')) {
+      try { result = render(source.replaceAll('\\\\', '\\')); } catch { /* show original below */ }
+    }
+  }
+  if (!result) {
+    // Keep a malformed formula local and readable. Never insert guessed TeX.
+    const open = token.markup || token.tag;
+    const close = open === '\\[' ? '\\]' : open === '\\(' ? '\\)' : open;
+    result = '<code class="katex-error" title="公式格式有误，显示原文">' +
+      escape(open + token.content + close) + '</code>';
+  }
+  if (!display) return '<eq>' + result + '</eq>';
+  const numbered = token.type === 'math_block_eqno';
+  return '<section' + (numbered ? ' class="eqno"' : '') + '><eqn>' + result + '</eqn>' +
+    (numbered ? '<span>(' + escape(token.info) + ')</span>' : '') + '</section>';
+}
+for (const type of ['math_inline','math_inline_double','math_block','math_block_eqno']) {
+  COACH_MD.renderer.rules[type] = coachMathToken;
+}
+function coachInline(text) { return COACH_MD.renderInline(String(text ?? '')); }
+function coachMarkdown(text) {
+  return '<div class="markdown-body">' + COACH_MD.render(String(text ?? '')) + '</div>';
+}
+
 
 const COACH_RESULTS = {lecture:'课件精讲', terms:'重点名词', exam:'考点聚焦', selftest:'章节自测'};
 let COACH_PREFILL = '';
@@ -126,7 +205,7 @@ async function mountCoachTerms(){
         const {sections} = await api('/api/study-coach/terms?' + new URLSearchParams({chapter:key}));
         if (!current() || version !== request) return;
         box.innerHTML = sections.map(section=>`<div class="coach-side-item">
-          <strong>${mdInline(section.title)}</strong>${coachLessonText(section)}
+          <strong>${coachInline(section.title)}</strong>${coachLessonText(section)}
           ${section.refs?.length ? `<div class="coach-refs">${coachSourceMarkup(section.refs)}</div>` : ''}</div>`).join('');
         bindCoachSources(box);
         coachLinkTextbookPages(box,key);
@@ -222,7 +301,7 @@ async function openCoachReader(chapter,kind,start=0,documentId=0,exact=false){
   evPopClose();
   const popup = evPopEl();
   popup.dataset.kpPop = '1';
-  evPopMount(null,`<div class="coach-reader"><div class="ph row"><h2>${mdInline(output.title)}</h2>
+  evPopMount(null,`<div class="coach-reader"><div class="ph row"><h2>${coachInline(output.title)}</h2>
     <button class="ghost" id="coach-close-reader">关闭</button></div>
     <div class="coach-reader-layout pbody"><aside><nav aria-label="章节目录" id="coach-toc"></nav></aside>
     <article id="coach-reading"></article></div></div>`);
@@ -237,8 +316,8 @@ async function openCoachReader(chapter,kind,start=0,documentId=0,exact=false){
     }
     group.nodes.push(index);
   });
-  const paintToc = group=>group.nodes.map(index=>`<button type="button" class="ghost" data-coach-section="${index}">${mdInline(sections[index].title)}</button>`).join('')+
-    [...group.children].map(([label,child])=>`<details open><summary>${mdInline(label)}</summary>${paintToc(child)}</details>`).join('');
+  const paintToc = group=>group.nodes.map(index=>`<button type="button" class="ghost" data-coach-section="${index}">${coachInline(sections[index].title)}</button>`).join('')+
+    [...group.children].map(([label,child])=>`<details open><summary>${coachInline(label)}</summary>${paintToc(child)}</details>`).join('');
   toc.innerHTML=paintToc(groups);
   const drafts = new Map(), revealed=new Set();
   const pageConvention=coachTextbookPageConvention(sections);
@@ -246,11 +325,11 @@ async function openCoachReader(chapter,kind,start=0,documentId=0,exact=false){
     const section = sections[index];
     toc.querySelectorAll('[data-coach-section]').forEach(button=>
       button.setAttribute('aria-current',Number(button.dataset.coachSection)===index?'true':'false'));
-    article.innerHTML=`<h3>${mdInline(section.title)}</h3>
+    article.innerHTML=`<h3>${coachInline(section.title)}</h3>
       ${coachLessonText(section)}
       ${kind==='selftest' ? `<label>你的答案 <textarea id="coach-attempt" rows="4"></textarea></label>
         <button type="button" class="ghost" id="coach-reveal">对照参考答案</button>
-        <div id="coach-solution" ${revealed.has(index)?'':'hidden'}>${mdToHtml(section.answer)}</div>` : ''}
+        <div id="coach-solution" ${revealed.has(index)?'':'hidden'}>${coachMarkdown(section.answer)}</div>` : ''}
       <div class="coach-refs" aria-label="引用来源">${coachSourceMarkup(section.refs)}</div>`;
     bindCoachSources(article);
     coachLinkTextbookPages(article,output.chapter,pageConvention);
@@ -316,12 +395,12 @@ function coachLectureToc(sections, indices, title){
   const render = nodes => nodes.map(node => {
     if (node.children){
       if (!node.file && node.children.length === 1 && !node.children[0].children) return render(node.children);
-      return `<li><details><summary class="mms-node">${node.file ? esc(node.label) : mdInline(node.label)}</summary>
+      return `<li><details><summary class="mms-node">${node.file ? esc(node.label) : coachInline(node.label)}</summary>
         <ul class="mms-kids">${render(node.children)}</ul></details></li>`;
     }
     const section = sections[node.index];
     const title = section.title.replace(/\s*[（(](?:课件)?原页\s*\d+[）)]\s*$/, '');
-    return `<li><button type="button" class="mms-node mms-kp" data-coach-section="${node.index}">${mdInline(title)}${section.slide
+    return `<li><button type="button" class="mms-node mms-kp" data-coach-section="${node.index}">${coachInline(title)}${section.slide
       ? `<span class="mms-pg">第 ${esc(section.slide.start)} 页</span>` : ''}</button></li>`;
   }).join('');
   return render(root.children);
@@ -368,7 +447,7 @@ function mountCoachLecture(output, sections, start){
     </nav></aside>
     <div class="mmkp-main">
       <div class="ph"><div class="src"><div class="loc" id="coach-point-title"></div>
-        <div class="hdg">${mdInline(output.title)}</div></div>
+        <div class="hdg">${coachInline(output.title)}</div></div>
         <button class="mmkp-toggle" id="coach-treebtn" aria-expanded="false">目录</button>
         <button type="button" class="ghost" id="coach-exam-btn" aria-controls="mmkp-body">考点聚焦</button>
         <button class="mmkp-teachbtn" id="coach-sidebtn" aria-expanded="false" aria-controls="coach-supplements">名词解释</button>
@@ -442,7 +521,7 @@ function mountCoachLecture(output, sections, start){
   function paintSide(focus=-1){
     const selected = sections.flatMap((section,i)=>section.section_kind==='terms' ? [{section,i}] : []);
     sideBody.innerHTML = selected.length ? selected.map(({section,i})=>`<details class="coach-side-item" ${focus===i?'open':''}>
-      <summary>${mdInline(section.title)}</summary><div>${coachLessonText(section)}
+      <summary>${coachInline(section.title)}</summary><div>${coachLessonText(section)}
       ${section.refs?.length ? `<div class="coach-refs">${coachSourceMarkup(section.refs)}</div>` : ''}</div></details>`).join('')
       : '<p class="small muted">本章还没有名词解释。</p>';
     bindCoachSources(sideBody);
@@ -462,7 +541,7 @@ function mountCoachLecture(output, sections, start){
     get('#mmkp-prev').disabled = seq <= 0;
     get('#mmkp-next').disabled = seq < 0 || seq >= indices.length-1;
     get('#coach-order').textContent = seq >= 0 ? `${seq+1} / ${indices.length}` : '';
-    get('#coach-point-title').innerHTML = exam ? '考点聚焦' : mdInline(section?.title || '本章精讲');
+    get('#coach-point-title').innerHTML = exam ? '考点聚焦' : coachInline(section?.title || '本章精讲');
     const previous=sections[trail.at(-1)?.pos];
     back.hidden=!previous;
     back.textContent=previous?.slide ? `↩ 返回第 ${previous.slide.start} 页` : '↩ 返回记忆清单';
@@ -488,7 +567,7 @@ function mountCoachLecture(output, sections, start){
       body.innerHTML = examIndices.length ? `<article id="coach-exam-reading">${examIndices.map(i=>{
         const item = sections[i];
         return `<div class="coach-exam-section" id="coach-exam-section-${i}">
-          <h3>${mdInline(item.title)}</h3>
+          <h3>${coachInline(item.title)}</h3>
           ${coachLessonText(item)}
           ${item.refs?.length ? `<div class="coach-refs" aria-label="引用来源">${coachSourceMarkup(item.refs)}</div>` : ''}
         </div>`;
