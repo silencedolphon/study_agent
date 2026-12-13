@@ -119,7 +119,7 @@ async function viewDocs(){
       <b>${esc(docsRes.stale)}</b>
     </div>` : ''}
     ${tabBar}
-    <div class="card" style="margin-top:14px">
+    <div class="card" style="margin-top:14px" ${FIRST?.public_demo ? 'hidden' : ''}>
       <h2>添加资料</h2>
       <div class="sub" style="margin:10px 0 6px">
         ${coachMode ? '教材上传后可在文件列表按章入库。课件和考试资料由操作台按需读取。' : '教材和考试资料上传后可在文件列表按章入库。'}

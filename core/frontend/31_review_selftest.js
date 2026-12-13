@@ -359,6 +359,11 @@ async function viewReview(){
     const test=attempt(), oldHistoryKey=historyKey;
     const history=data.history || [], recent=history.reduce((previous,row)=>
       !previous || row.completed_at>=previous.completed_at ? row : previous,null);
+    if (FIRST?.public_demo) {
+      clearButton.hidden=true;
+      courseNote.textContent='在线练习仅在当前页面核对答案，AI 自测与历史记录请使用本机版。';
+      return;
+    }
     card.hidden=false;
     courseNote.textContent = data.course.point_count
       ? `${data.course.point_count} 个知识点`

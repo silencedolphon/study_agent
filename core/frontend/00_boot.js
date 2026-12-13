@@ -63,6 +63,16 @@ let FIRST = null;
 async function loadFirstrun(force){
   if (FIRST && !force) return FIRST;
   try { FIRST = await api('/api/firstrun'); } catch(e){ return FIRST; }
+  if (FIRST.public_demo && !document.body.classList.contains('public-demo')) {
+    document.body.classList.add('public-demo');
+    $('.study-breadcrumb').textContent = '在线示例 · 只读';
+    $('#subj').hidden = true;
+    $('#subj').insertAdjacentHTML('beforebegin',
+      '<a id="demo-download" class="ghost" href="https://github.com/silencedolphon/study_agent/releases/latest" target="_blank" rel="noopener noreferrer">下载本机版 ↗</a>');
+    Object.assign(GUIDE_STEPS.demoEnd, {target:'#demo-download', title:'带走这门示例课',
+      text:'下载本机版并解压，双击 start.cmd。示例课已随包附赠。点右上角的学科名可新建自己的学科，上传资料和保存记录。'});
+    GUIDE_STEPS.demoTry.text = '选题型或考点，作答后点“核对答案”。在线练习不会保存作答记录。';
+  }
   renderFirstrun();
   return FIRST;
 }
@@ -83,7 +93,7 @@ function renderFirstrun(){
       <div><h3>示例课 · 小讲堂一共能坐多少人？</h3>
       <div class="frbody">跟着指南读等差数列精讲，查名词、看考点，再做一道题。无需密钥。</div></div>
       <div class="fr-actions"><button class="act" onclick="guideStart('sample')">体验示例课 →</button>
-        <button class="ghost" onclick="subjNewDialog()">新建学科</button>
+        ${d.public_demo ? '<span class="small muted">上传资料与 AI 功能请用本机版</span>' : '<button class="ghost" onclick="subjNewDialog()">新建学科</button>'}
         <button class="ghost" aria-label="收起示例提示" title="可从使用指南重新进入" onclick="dismissExample()">×</button></div>
     </div>`);
   } else if (!d.example && !(d.credential && d.credential.ok)) {
@@ -129,7 +139,11 @@ async function go(name){
   // 卡 C-0071：与页面渲染**并行**拉一次首次运行体检（本地毫秒级），
   // 入库完成 / 配好密钥后切页，横幅会自动收掉，不用手动刷新。
   loadFirstrun(true);
-  try { await VIEWS[name].render(); }
+  try {
+    if (FIRST?.public_demo && ['console','assistant'].includes(name)) {
+      $('#view').innerHTML = '<div class="card"><h2>'+esc(VIEWS[name].label)+'</h2><p>在线示例不接收私人资料或密钥。请下载本机版使用 AI 功能。</p><button class="act" onclick="guideStart(\'sample\')">体验示例课 →</button></div>';
+    } else await VIEWS[name].render();
+  }
   catch(e){ $('#view').innerHTML = `<div class="empty">出错：${esc(e.message)}</div>`; }
   if (CURRENT !== name) return;
   // 恢复期压住"滚动即关"（滚动位置重试会触发 window.scroll）。

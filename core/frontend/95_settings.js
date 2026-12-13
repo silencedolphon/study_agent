@@ -91,6 +91,12 @@ async function openSettings(tab='appearance'){
   settingsDialog.showModal();
   chooseSettingsPage(view,tab==='console' ? tab : 'appearance');
   try {
+    if (FIRST?.public_demo) {
+      $('[data-settings-tab="console"]',menu).remove();
+      $('option[value="console"]',mobile).remove();
+      chooseSettingsPage(view,'appearance');
+      return;
+    }
     const data=await api('/api/settings');
     if(settingsView!==view) return;
     view.ready=true;

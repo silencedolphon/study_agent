@@ -19,6 +19,7 @@ function shareWatchProgress(node){
 }
 
 function shareOverviewMarkup(){
+  if (FIRST?.public_demo) return "";
   return `<section class="card ov-panel" id="overview-share" tabindex="-1" aria-labelledby="share-title">
     <div class="ov-panel-head"><h2 id="share-title">分享包</h2>
       <button class="act" id="share-export" type="button">导出分享包</button></div>
@@ -29,6 +30,7 @@ function shareOverviewMarkup(){
 }
 
 function bindShareOverview(subject){
+  if (FIRST?.public_demo) return;
   const drop = $('#share-drop');
   const input = $('#share-file');
   $('#share-export').onclick = () => openShareExport(subject);
@@ -396,4 +398,4 @@ function shareImportResult(result, retry){
   $('#share-complete').onclick = () => { closeModal(); if (CURRENT === 'overview') void go('overview'); };
 }
 
-loadFirstrun().then(info=>go(info?.example && !exampleDismissed() ? 'overview' : 'assistant'));
+loadFirstrun().then(info=>go(info?.example && (info.public_demo || !exampleDismissed()) ? 'overview' : 'assistant'));

@@ -6673,6 +6673,7 @@ def _unique_review_fields(pairs):
 
 
 class Handler(BaseHTTPRequestHandler):
+    public_demo = False
     server_version = 'study_agent-dashboard'
 
     def log_message(self, fmt, *args):  # 静音默认访问日志
@@ -6726,7 +6727,7 @@ class Handler(BaseHTTPRequestHandler):
         if subject is None:
             png, info = api_teach_page(doc_id, page, dpi)
         else:
-            if not study_coach.enabled() or not study_console.browser_request(self):
+            if not study_coach.enabled() or not (self.public_demo or study_console.browser_request(self)):
                 return self._json({"error": "教材原页仅供本机自学教练查看。"}, 403)
             with _lock:
                 if subject != subjects_mod.current():
@@ -6752,7 +6753,7 @@ class Handler(BaseHTTPRequestHandler):
         path = u.path
         try:
             if path == "/api/study-coach/textbook-pages":
-                if not study_coach.enabled() or not study_console.browser_request(self):
+                if not study_coach.enabled() or not (self.public_demo or study_console.browser_request(self)):
                     return self._json({"error": "教材原页仅供本机自学教练查看。"}, 403)
                 subject = qs.get("subject")
                 doc_id = qs.get("doc_id")
@@ -6774,7 +6775,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(result)
 
             if path == "/api/study-coach/page":
-                if not study_coach.enabled() or not study_console.browser_request(self):
+                if not study_coach.enabled() or not (self.public_demo or study_console.browser_request(self)):
                     return self._json({"error": "原件页仅供本机自学教练查看。"}, 403)
                 with _lock:
                     if qs.get("subject") != subjects_mod.current():
@@ -7060,6 +7061,9 @@ class Handler(BaseHTTPRequestHandler):
                     # 卡 C-0071：首次运行体检（空库 / 无密钥）——首屏引导横幅用它。
                     # 只读、进 `_lock`（要读文档数），毫秒级，不碰模型。
                     if path == "/api/firstrun":
+                        if self.public_demo:
+                            return self._json({"public_demo": True, "empty": False, "example": starter.find_example(conn),
+                                               "docs": conn.execute("SELECT COUNT(*) FROM documents").fetchone()[0]})
                         return self._json(api_firstrun(conn))
                     if path == "/api/notes":
                         return self._json(api_notes(conn))
@@ -7584,7 +7588,8 @@ class Handler(BaseHTTPRequestHandler):
     def _review_selftest_request(self, method):
         route = urlparse(self.path)
         action = route.path.removeprefix("/api/review-selftest/")
-        if not study_coach.enabled() or not study_console.browser_request(self, post=method == "POST"):
+        demo_read = self.public_demo and method == "GET" and action in ("courses", "state", "practice", "mistakes")
+        if not study_coach.enabled() or not (demo_read or study_console.browser_request(self, post=method == "POST")):
             if (method, action) == ("GET", "mistakes"):
                 return self._json({"enabled": False, "courses": []})
             return self._json({"error": "请在本机自学教练看板使用课件自测。"}, 403)
@@ -7621,6 +7626,8 @@ class Handler(BaseHTTPRequestHandler):
                 if action == "practice":
                     return self._json(review_practice.view(conn, course, _int_arg(data.get("offset"), 0),
                                                            data.get("question_type"), data.get("tag")))
+                if demo_read and action == "state":
+                    return self._json(review_selftest.state(conn, course))
                 result = review_selftest_harness.state(conn, console, subject, course)
                 if action == "state":
                     return self._json(result)
@@ -7792,7 +7799,7 @@ class DashboardServer(ThreadingHTTPServer):
         super().server_bind()
 
 
-def main(argv=None):
+def main(argv=None, *, handler=Handler):
     import argparse
 
     ap = argparse.ArgumentParser(description='学习看板（本地 Web UI）')
@@ -7805,7 +7812,12 @@ def main(argv=None):
     subj = subjects_mod.restore()
     config.ensure_dirs()
 
-    if not args.no_example:
+    if handler.public_demo:
+        # The public reader must never serve an existing database or a partial import.
+        if not starter.install_example():
+            raise RuntimeError("在线示例只能从全新的隔离目录启动。")
+        print("[在线示例] 已载入等差数列示例课，开放只读体验。", flush=True)
+    elif not args.no_example:
         try:
             if starter.install_example():
                 print("[示例课程] 已在默认学科导入等差数列示例。", flush=True)
@@ -7822,7 +7834,7 @@ def main(argv=None):
 
     url = f"http://{args.host}:{args.port}/"
     try:
-        srv = DashboardServer((args.host, args.port), Handler)
+        srv = DashboardServer((args.host, args.port), handler)
     except OSError as error:
         print(f"无法监听 {url}，请检查端口占用。{error}", file=sys.stderr)
         return 1
