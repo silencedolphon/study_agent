@@ -222,6 +222,71 @@ def _quality(pdf,rows):
             row["table"]=outcome
     return rows
 
+def _retry_window(pdf, home, folder, lo, hi, mode, errors, notify=None):
+    """Keep good pages, bisect failed spans, and persist successful repairs."""
+    if notify:
+        notify(lo+1, hi+1, len(pdf))
+    cache = folder / f"p{lo+1}-{hi+1}-{mode}.json"
+    try:
+        result = _parse_window(pdf, home, folder, lo, hi, mode)
+    except (OSError, ValueError, subprocess.SubprocessError, zipfile.BadZipFile, KeyError, TypeError) as exc:
+        errors.append({"start": lo+1, "end": hi+1, "error": type(exc).__name__,
+                       "returncode": getattr(exc, "returncode", None)})
+        result = [[] for _ in range(hi-lo+1)]
+    missing = [i for i, blocks in enumerate(result) if not blocks]
+    if not missing:
+        return result
+    if lo == hi:
+        if cache.is_file():
+            cache.unlink(missing_ok=True)
+        return [[]]
+    for _, run in groupby(enumerate(missing), lambda pair: pair[1]-pair[0]):
+        indexes = [i for _,i in run]
+        first, last = indexes[0], indexes[-1]
+        middle = (first+last)//2
+        spans = [(first,middle),(middle+1,last)] if len(indexes)==len(result) else [(first,last)]
+        for a,b in spans:
+            result[a:b+1] = _retry_window(pdf,home,folder,lo+a,lo+b,mode,errors,notify)
+    _atomic(cache, _encode(result))
+    return result
+
+
+def recover_scans(path, pages):
+    """Bound memory on desktop. A failed page must not discard its neighbours."""
+    from . import extract
+    res = extract.ExtractResult()
+    engine = extract._get_ocr()
+    pending = set(pages)
+    if engine is not None:
+        def run(batch, retry=False):
+            try:
+                part = extract.ocr_pdf_pages(path,batch,engine=engine,
+                                             dpi=max(config.OCR_DPI,180) if retry else None)
+            except Exception as exc:
+                if len(batch)>1:
+                    mid = len(batch)//2
+                    run(batch[:mid])
+                    run(batch[mid:])
+                elif not retry:
+                    run(batch,True)
+                else:
+                    res.warnings.append(f"第 {batch[0]} 页 OCR 失败：{type(exc).__name__}")
+                return
+            res.blocks.extend(part.blocks)
+            res.warnings.extend(part.warnings)
+            pending.difference_update(b.page for b in part.blocks if b.text.strip())
+            if not retry:
+                for page in batch:
+                    if page in pending:
+                        run([page],True)
+        for i in range(0,len(pages),8):
+            run(pages[i:i+8])
+    res.meta["missing_pages"] = sorted(pending)
+    if pending:
+        res.warnings.append(f"仍有 {len(pending)} 页未识别，精讲须核对原图。")
+    return res
+
+
 def ensure(path,digest,notify=None):
     import pymupdf
 
@@ -240,6 +305,7 @@ def ensure(path,digest,notify=None):
             raise ValueError("本地 PDF 识别运行库未配置")
         folder.mkdir(parents=True,exist_ok=True)
         warnings=[]
+        errors=[]
         misses=[]
         rows=[]
         with pymupdf.open(path) as pdf:
@@ -248,18 +314,15 @@ def ensure(path,digest,notify=None):
                 group=[idx for idx,_ in pages]
                 for offset in range(0,len(group),WINDOW):
                     lo,hi=group[offset],group[min(offset+WINDOW,len(group))-1]
-                    if notify:
-                        notify(lo+1,hi+1,len(pdf))
-                    try:
-                        parsed=_parse_window(pdf,home,folder,lo,hi,mode)
-                    except (OSError,ValueError,subprocess.SubprocessError,zipfile.BadZipFile,KeyError):
-                        parsed=[[] for _ in range(hi-lo+1)]
+                    parsed=_retry_window(pdf,home,folder,lo,hi,mode,errors,notify)
                     for index,result in enumerate(parsed,lo):
                         page=pdf[index]
                         if not result:
                             misses.append(index+1)
                             result=[{"type":"unread_page","bbox":[0,0,1,1],"content":""}]
                         rows.extend(_row(page,index+1,i,block,digest) for i,block in enumerate(result))
+            if errors:
+                _atomic(folder/"retry-report.json", _encode({"failures":errors,"remaining":misses}))
             if misses:
                 warnings.append(f"本地识别未返回 {len(misses)} 页，已保留原页，重新摘取可补读。")
             result={"version":VERSION,"source_sha256":digest,"pages":len(pdf),

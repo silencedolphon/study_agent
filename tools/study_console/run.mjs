@@ -1,3 +1,4 @@
+import {watchUsage} from './usage.mjs';
 
 import { createInterface } from 'node:readline';
 import { readFile, writeFile } from 'node:fs/promises';
@@ -53,7 +54,7 @@ const line = await new Promise((resolve, reject) => {
 const {
   prompt, model, desk, reviewSelftest, reasoningEffort, maxTokens,
   contextWindow, compactionHeadroom, compactionThreshold, maxParallelTools,
-  maxWorkers, workerModel, workerEffort, toolTimeoutMs, streamIdleTimeoutMs, startupBudgetMs, modelBudgetMs,
+  maxWorkers, workerModel, workerEffort, reviewEffort, summaryEffort, toolTimeoutMs, streamIdleTimeoutMs, startupBudgetMs, modelBudgetMs,
 } = JSON.parse(line);
 const here = name=>fileURLToPath(new URL(name,import.meta.url));
 const patches = [patch];
@@ -98,6 +99,8 @@ const env = {
   STUDY_CONSOLE_MAX_SUBAGENTS: String(maxWorkers),
   STUDY_CONSOLE_SUBAGENT_MODEL: workerModel,
   STUDY_CONSOLE_SUBAGENT_EFFORT: workerEffort ?? '',
+  STUDY_LECTURE_REVIEW_EFFORT: reviewEffort || 'inherit',
+  STUDY_LECTURE_SUMMARY_EFFORT: summaryEffort || 'inherit',
   STUDY_CONSOLE_TOOL_TIMEOUT_MS: String(toolTimeoutMs),
   NODE_OPTIONS: [process.env.NODE_OPTIONS, `--import=${noMcpDeadline}`].filter(Boolean).join(' '),
 };
@@ -116,6 +119,7 @@ const trace = notification=>{
     if(thinking) write({event:'thinking',role:childSessions.has(notification.params.sessionId)?'子代理':'主代理',text:thinking});
   }
 };
+const stopUsage = desk ? watchUsage(home,usage=>write({event:'usage',usage})) : null;
 const result = await runTurn({
   createHarness: initializeTimeoutMs => new DeepSeekHarness({
     profile: 'sdk-minimal', processCwd: home, cwd: home, dshHome: home,
@@ -131,6 +135,7 @@ const result = await runTurn({
   isStartupTimeout: error => error instanceof RequestTimeoutError,
   report: phase => write({event: 'phase', phase}),
 });
+stopUsage?.();
 input.close();
 if (result.diagnostic) result.diagnostic = result.diagnostic.slice(0, 2000);
 write(result);

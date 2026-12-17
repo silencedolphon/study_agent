@@ -6,7 +6,7 @@ let settingsView = null;
 const consoleFieldGroups = [
   ['API 与模型', ['CONSOLE_BASE_URL', 'CONSOLE_API_KEY', 'CONSOLE_MODEL', 'CONSOLE_REASONING_EFFORT']],
   ['上下文与输出', ['CONSOLE_CONTEXT_WINDOW', 'CONSOLE_MAX_TOKENS', 'CONSOLE_COMPACTION_PERCENT']],
-  ['子代理与工具', ['CONSOLE_MAX_SUBAGENTS', 'CONSOLE_SUBAGENT_MODEL', 'CONSOLE_SUBAGENT_REASONING_EFFORT', 'CONSOLE_MAX_PARALLEL_TOOL_CALLS']],
+  ['子代理与工具', ['CONSOLE_MAX_SUBAGENTS', 'CONSOLE_SUBAGENT_MODEL', 'CONSOLE_SUBAGENT_REASONING_EFFORT', 'CONSOLE_LECTURE_REVIEW_EFFORT', 'CONSOLE_LECTURE_SUMMARY_EFFORT', 'CONSOLE_MAX_PARALLEL_TOOL_CALLS']],
   ['超时', ['CONSOLE_TIMEOUT_SECONDS', 'CONSOLE_STARTUP_TIMEOUT_SECONDS', 'CONSOLE_TOOL_TIMEOUT_SECONDS', 'CONSOLE_STREAM_IDLE_TIMEOUT_SECONDS']],
 ];
 const settingChoiceLabels = {auto:'自动', inherit:'跟随主代理', off:'关闭', low:'低', medium:'中', high:'高', max:'最高'};
@@ -134,7 +134,7 @@ function consoleFieldInput(field, value){
   const id='setting-'+field.key;
   if(field.type==='enum'){
     return `<select id="${id}" data-setting="${field.key}">
-      ${field.choices.map(choice=>`<option value="${esc(choice)}" ${choice===value?'selected':''}>${esc(settingChoiceLabels[choice] || choice)}</option>`).join('')}
+      ${field.choices.map(choice=>`<option value="${esc(choice)}" ${choice===value?'selected':''}>${esc(choice==='inherit' && field.key.startsWith('CONSOLE_LECTURE_') ? '跟随子代理' : settingChoiceLabels[choice] || choice)}</option>`).join('')}
     </select>`;
   }
   if(field.type==='secret'){

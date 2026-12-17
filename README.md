@@ -56,3 +56,13 @@ python tools/start_with_seed.py --host 0.0.0.0 --port "$PORT" --no-open
 学习看板源代码采用 MIT 许可，版权归潜声海豚。自学助手改编自 jeremylinnnnn 的 [个人自学教练（personal-study-coach）](https://github.com/jeremylinnnnn/personal-study-coach)。上游 MIT 许可保存在 `tools/study_console/coach_skill/LICENSE`。
 
 第三方字体、渲染器、模型和依赖依据各自许可。源码包包含前端所需的排版资产，运行依赖由安装程序单独取得。PyMuPDF 采用 AGPL-3.0 或商业双许可。组合分发时需要遵守其适用条款。详见 [第三方声明](THIRD-PARTY-NOTICES.md)。
+
+## 课件精讲与断点续跑
+
+- 知识点窗口优先展示概念之间的联系、成立条件与关键推导，按需展开补充讲解。部分旧讲义也支持折叠，原稿和导出内容不变。
+- 操作台按小组撰写，逐页核验原图、页码和引用，只为可疑页面派发复核。正常完成一组后，在学科索引目录的 `.lecture-progress` 下保存本地断点，整份成功保存后清理。
+- 汇总失败会自动重试一次。若任务暂停或看板重启，在操作台指定原章节和原课件继续精讲。相同资料版本、教材切块和精讲规则下会恢复完整分组，未完成的小组需要重新处理。
+- 操作台回复下的「Token 用量」可展开查看各阶段输入、输出和缓存读取。用量来自模型已返回的记录，实际费用以服务商账单为准。
+- 在「设置 → 操作台参数 → 子代理与工具」可分别调整异常页复核和记忆清单的推理强度，默认均为 high。
+
+本地回归检查可运行 `python tools/check_lecture_resume.py` 和 `node tools/check_lecture_runtime.mjs`，无需模型密钥。

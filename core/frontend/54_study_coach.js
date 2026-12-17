@@ -406,6 +406,52 @@ function coachLectureToc(sections, indices, title){
   return render(root.children);
 }
 
+// Organize rendered blocks only. Keep source Markdown, math, tables and links intact.
+function coachFocusLesson(host,section){
+  if (!section.slide || section.section_kind && section.section_kind !== 'lecture') return;
+  const md=host.querySelector('.coach-text > .markdown-body');
+  if (!md || md.querySelector(':scope > .coach-extra')) return;
+  const blocks=[...md.children];
+  const divider=blocks.findIndex(el=>el.matches('h2') && el.textContent.trim()==='补充');
+  const extra=document.createElement('details');
+  extra.className='kpmore coach-extra';
+  const summary=document.createElement('summary');
+  extra.append(summary);
+  if (divider>0 && divider<blocks.length-1){
+    summary.textContent='补充讲解';
+    extra.append(...blocks.slice(divider+1));
+    blocks[divider].replaceWith(extra);
+    return;
+  }
+  // Older handouts have no divider. Promote only explicitly labelled reasoning
+  // in recognized templates, leaving unfamiliar layouts in their original order.
+  const intro=blocks[0]?.querySelector(':scope > strong:first-child')?.textContent || '';
+  summary.textContent='其余讲解与课件摘录';
+  if (/^这一页要解决什么/.test(intro) && blocks[1]?.matches('ul')){
+    const list=blocks[1], items=[...list.children];
+    const why=items.filter(li=>/^(?:追问.{0,5}为什么|逐条.{0,4}为什|逐条理解为何|为什么|为何|因果链|一句话机制|机制|原理|分类逻辑|关键联系|与.{1,10}(?:的联系|对比|衔接)|读图结论)/.test(li.textContent.trim()));
+    if (!why.length || why.length===items.length) return;
+    const lead=document.createElement('ul');
+    const limits=items.filter(li=>/^(?:成立条件|适用条件|使用条件|适用边界|前提|例外|限制条件|.{0,6}提醒[（(].*可疑)/.test(li.textContent.trim()));
+    lead.append(...why,...limits);
+    extra.append(...blocks);
+    if (list.children.length===0) list.remove();
+    md.append(lead,extra);
+  } else if (/^(考试结论|本页要点)/.test(intro)){
+    const headers=blocks.map((el,i)=>({i,label:el.matches('p') ?
+      el.querySelector(':scope > strong:first-child')?.textContent || '' : ''}))
+      .filter(h=>/^(?:[一二三四五六七八九十\d]+[.、．]|教材对应)/.test(h.label));
+    const key=headers.find(h=>/为什么|因果|机制|判别|操作流程|术语对比|把.{1,6}讲透|对比表|分类对照|怎样|如何/.test(h.label)
+      && !/怎样背|如何记|自测|记忆抓手|口诀/.test(h.label));
+    if (!key || !key.i) return;
+    const end=headers.find(h=>h.i>key.i && !/成立条件|适用条件|适用边界|使用条件|限制条件|例外/.test(h.label))?.i ?? blocks.length;
+    const lead=blocks.slice(key.i,end);
+    if (lead.length===1 && lead[0].children.length===1 && lead[0].textContent.trim()===key.label) return;
+    extra.append(...blocks);
+    md.append(...lead,extra);
+  }
+}
+
 function coachLecturePages(section){
   if (section.section_kind === 'memory') return [];
   if (section.slide) return [section.slide];
@@ -481,6 +527,7 @@ function mountCoachLecture(output, sections, start){
   function jump(target,button){
     const slide=get('#coach-point-slide');
     trail.push({pos:index,top:body.scrollTop,open:slide?.open ?? showSlide,
+      expanded:!!body.querySelector('.coach-extra[open]'),
       anchor:[...body.querySelectorAll('[data-slide-page]')].indexOf(button),
       offset:button.getBoundingClientRect().top-body.getBoundingClientRect().top});
     showSlide=true;
@@ -493,6 +540,8 @@ function mountCoachLecture(output, sections, start){
     if (!previous) return;
     showSlide=previous.open;
     paint(previous.pos);
+    const extra=body.querySelector('.coach-extra');
+    if (extra && previous.expanded) extra.open=true;
     const anchor=body.querySelectorAll('[data-slide-page]')[previous.anchor];
     anchor?.closest('.coach-slide-group')?.querySelector('button[aria-expanded="false"]')?.click();
     const restore=()=>{
@@ -600,6 +649,7 @@ function mountCoachLecture(output, sections, start){
       <div id="mmkp-links" hidden></div><div id="mmkp-noteedit" hidden></div><div id="mmkp-notelist" hidden></div>`;
     bindCoachSources(body);
     const file=section.slide?.file || section.scope;
+    coachFocusLesson(body,section);
     coachLinkSlides(body.querySelector('.coach-text'),section,sections,byFile.get(file),jump);
     coachLinkTextbookPages(body,output.chapter,pageConvention);
     body.scrollTop=0;

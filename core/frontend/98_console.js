@@ -1,3 +1,17 @@
+function consoleUsage(usage){
+  const stages={main:'主代理',write:'精讲撰写',review:'异常页复核',summary:'记忆清单',other:'其他子代理'};
+  const rows=Object.entries(usage||{}).filter(([key,row])=>Object.hasOwn(stages,key)&&row?.totalTokens);
+  if(!rows.length) return '';
+  const number=n=>Number(n||0).toLocaleString('zh-CN');
+  const total=key=>number(rows.reduce((n,[,row])=>n+Number(row[key]||0),0));
+  return '<details class="console-trace" data-token-usage><summary>Token 用量 · '+total('totalTokens')+
+    '（含缓存读取 '+total('cacheReadTokens')+'）</summary><div style="overflow:auto"><table>'+
+    '<thead><tr><th>阶段</th><th>会话数</th><th>未缓存输入</th><th>缓存读取</th><th>输出</th><th>合计</th></tr></thead><tbody>'+
+    rows.map(([key,r])=>'<tr><th>'+stages[key]+'</th>'+['sessions','inputTokens','cacheReadTokens','outputTokens','totalTokens']
+      .map(k=>'<td>'+number(r[k])+'</td>').join('')+'</tr>').join('')+
+    '</tbody></table></div><small>按本轮已返回用量统计，含推理输出。未返回用量的请求不计入，实际费用以服务商账单为准。</small></details>';
+}
+
 const CONSOLE_EXAMPLES = ['看看当前学科有哪些资料', '查看我的待复习内容', '检查正在运行的任务'];
 const CONSOLE_STATES = {running:'处理中', done:'已回复', failed:'失败', stopped:'已停止',
   partial:'回复未完成',
@@ -138,6 +152,7 @@ async function viewConsole(){
         <div class="console-reply-head"><strong>${turn.actions.some(a=>a.target==='study_schedule')?'学习助手':'DeepSeek'}</strong><span class="small muted">${esc(CONSOLE_STATES[turn.status] || turn.status)}</span></div>
         ${turn.answer ? `<div class="console-reply-text">${consoleMarkdown(turn.answer)}</div>` : ''}
         ${turn.error ? `<p class="console-error">${esc(turn.error)}</p>` : ''}
+        ${consoleUsage(turn.usage)}
         ${turn.thinking?.length ? `<details class="console-trace"><summary>DeepSeek 思考</summary>
           ${turn.thinking.map(block=>`<details><summary>${esc(block.role)}</summary><p class="console-thinking">${esc(block.text)}</p></details>`).join('')}</details>` : ''}
         ${turn.activities.length ? `<details class="console-trace" ${turn.status === 'running' ? 'open' : ''}>
@@ -168,7 +183,10 @@ async function viewConsole(){
     if (turns.length){
       const nodes = turns.map(turn=>{
         const existing = articles.get(turn.id);
-        return existing?.dataset.revision === String(turn.revision) ? existing : renderTurn(turn);
+        if(existing?.dataset.revision === String(turn.revision)) return existing;
+        const node=renderTurn(turn);
+        if(existing?.querySelector('[data-token-usage][open]')) node.querySelector('[data-token-usage]')?.setAttribute('open','');
+        return node;
       });
       log.replaceChildren(...nodes);
     } else log.innerHTML = !restored ? '<div class="console-empty">正在恢复对话…</div>' : `

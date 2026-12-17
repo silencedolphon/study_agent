@@ -104,6 +104,9 @@ DESK_PROMPT = ("{base}\nexecute 工具在本轮直接写入看板，按执行结
     "整理重点名词时选定对应课件和教材章节，要求子代理核对原文中的中英对照及释义，两项都有出处才收录。"
     "操作台生成的重点名词会自动出现在知识点页的名词解释栏，"
     "查看既有名词用 read_chapter_glossary。"
+    "精讲先用 study_library 对照课件主题和教材章节名，不能机械按课件编号匹配。"
+    "专章优先于概论，同一课件可跨章取材，归档章选最相关专章。先在 summary 给出主题结构与检索计划。"
+    "若教材章节有缺口，先告知用户并要求子代理从原书目录定位回源。study_worker 自动分组撰写、本地校验、仅复核异常页并汇总。失败沿用原 task_id，禁止重新登记整份课件。若提示暂停，报告断点并停止，等用户续跑。新对话或重启后，用相同章节和原件重新登记获取新编号，自动恢复已完成组。"
     "课件精讲必须用 study_plan 登记 kind=lecture，再派发 study_worker。同一教材章可有多份独立课件，"
     "按原件分别登记并可并行执行，或一次登记多份。返回已完成时核对具体文件名，不能据此跳过同章其他课件。"
     "精讲逐页由子代理直接读取原图和文本，无需旧入库识图密钥。失败时报告未完成文件和具体原因，"
@@ -181,6 +184,8 @@ def _runtime_options(*, desk, coach):
         "maxWorkers": value("CONSOLE_MAX_SUBAGENTS"),
         "workerModel": value("CONSOLE_SUBAGENT_MODEL"),
         "workerEffort": effort if worker_effort == "inherit" else worker_effort,
+        "reviewEffort": value("CONSOLE_LECTURE_REVIEW_EFFORT"),
+        "summaryEffort": value("CONSOLE_LECTURE_SUMMARY_EFFORT"),
         "maxParallelTools": value("CONSOLE_MAX_PARALLEL_TOOL_CALLS"),
         "modelBudgetMs": value("CONSOLE_TIMEOUT_SECONDS") * 1000 or None,
         "startupBudgetMs": value("CONSOLE_STARTUP_TIMEOUT_SECONDS") * 1000,
@@ -330,7 +335,7 @@ class Console:
         revision = "|".join(f"{t['id']}:{t.get('revision', 0)}" for t in thread["turns"])
         if since == revision:
             return {"thread": thread["id"], "revision": revision, "unchanged": True}
-        fields = ("id", "prompt", "status", "phase", "answer", "error", "activities", "thinking")
+        fields = ("id", "prompt", "status", "phase", "answer", "error", "activities", "thinking", "usage")
         return {"thread": thread["id"], "revision": revision, "turns": [
             {**{key: deepcopy(turn.get(key, [])) for key in fields},
              "revision": turn.get("revision", 0),
@@ -569,6 +574,11 @@ class Console:
             if result.get("event") in ("question", "question_cancelled"):
                 self._runtime_question(turn, result, secret)
                 continue
+            if result.get("event") == "usage":
+                with self.lock:
+                    turn["usage"]=result["usage"]
+                    _changed(turn)
+                continue
             if result.get("event") == "activity":
                 self._activity(turn, str(result.get("label", ""))[:190])
                 continue
@@ -675,6 +685,26 @@ class Console:
             if not turn or not turn.get("desk"):
                 raise ValueError("没有可派发的对话。")
             workers = turn["workers"]
+            if action=="split":
+                tid=values.get("task_id")
+                plan=turn["plans"].get(tid)
+                if not plan:
+                    raise ValueError("未找到已登记任务。")
+                task=plan.get("task")
+                if not task or task.kind!="lecture" or not task.integrated:
+                    return {"groups":[]}
+                from core import lecture_groups
+                if any(p["scope"]==plan["scope"] for p in workers.values()):
+                    raise ValueError("该课件已有执行中的任务，请等待当前任务。")
+                if plan.get("summary_runs",0)>=2 and not task.finished:
+                    return {"groups":[],"paused":True}
+                if not plan.get("children"):
+                    children=lecture_groups.split(plan)
+                    plan["children"]=[secrets.token_urlsafe(12) for _ in children]
+                    pending={key:p for key,p in zip(plan["children"],children) if not p.get("reviewed")}
+                    turn["plans"].update(pending)
+                    self._activity(turn,f"{plan['label']} · 共 {len(children)} 组，恢复 {len(children)-len(pending)} 组，只写剩余 {len(pending)} 组")
+                return {"groups":[k for k in plan["children"] if k in turn["plans"]]}
             if action == "begin":
                 if turn.get("direct_running") or turn.get("subject_changed"):
                     raise ValueError("当前指令正在执行看板操作或已切换学科。")
@@ -690,21 +720,72 @@ class Console:
                         and values.get("can_read_images") is not True):
                     self._activity(turn, plan["label"] + " · 子代理未能启用原图输入")
                     raise ValueError("当前 Harness 子代理未确认图片输入支持。请在操作台为子代理选择支持图片的模型（如 deepseek-flash），无需配置入库识图密钥。")
-                turn["plans"].pop(task_id)
+                prompt = plan["prompt"]
+                phase = "other"
+                if plan.get("children"):
+                    # The parent stays registered until save succeeds. A failed
+                    # summary can therefore reuse both its ID and the verified rows.
+                    if any(p is plan for p in workers.values()):
+                        raise ValueError("正在汇总，请勿重复派发。")
+                    from core import lecture_groups
+                    if task.finished:
+                        phase = "save"
+                    else:
+                        if plan.get("summary_runs",0)>=2:
+                            raise ValueError("汇总已暂停，已保留全部分组。")
+                        prompt=lecture_groups.collect(plan)
+                        plan["summary_runs"]=plan.get("summary_runs",0)+1
+                        phase="summary"
+                else:
+                    if getattr(task,"span",None):
+                        phase="review" if plan.get("resume_review") else "write"
+                        if phase=="review":
+                            task.finished=True
+                            task.review_seen=set()
+                            prompt=lecture_groups.prepare_review(plan)
+                    turn["plans"].pop(task_id)
                 worker_id = secrets.token_urlsafe(12)
                 workers[worker_id] = plan
-                self._activity(turn, plan["label"] + " · 正在派发子代理")
-                return {"label": plan["label"], "worker_id": worker_id,
-                        "prompt": plan["prompt"] + f"\n调用每个 coach_ 工具时必须传 worker_id={worker_id}。"}
+                plan["task_id"]=task_id
+                label=plan["label"]+{"summary":" · 汇总","review":" · 异常页复核","save":" · 重新保存"}.get(phase,"")
+                self._activity(turn, label + (" · 正在派发子代理" if phase!="save" else ""))
+                return {"label":label,"worker_id":worker_id,"phase":phase,
+                        "prompt":prompt+f"\n调用每个 coach_ 工具时必须传 worker_id={worker_id}。"}
             worker_id = values.get("worker_id")
             plan = workers.get(worker_id) if isinstance(worker_id, str) else None
+            if action=="review" and plan and not plan.get("saving"):
+                task=plan.get("task")
+                if not getattr(task,"span",None):
+                    return {}
+                from core import lecture_groups
+                with task.lock:
+                    task.review_seen=set()
+                    prompt=lecture_groups.prepare_review(plan)
+                if not prompt:
+                    return {"skip":True}
+                plan["resume_review"]=True
+                self._activity(turn,plan["label"]+" · 仅复核异常页 "+str(sorted(task.review_pages)))
+                return {"prompt":prompt+f"\n每个 coach_ 工具必须传 worker_id={worker_id}。"}
             if not plan or plan.get("saving") or action not in ("finish", "release"):
                 raise ValueError("当前没有运行中的学习子代理。")
             task = plan.get("task")
             if action == "release":
                 workers.pop(worker_id)
+                if getattr(task,"span",None):
+                    task.finished=False
+                    task.reviewing=False
+                    turn["plans"][plan["task_id"]]=plan
                 self._activity(turn, plan["label"] + " · 子代理中断 · " + str(values.get("diagnostic", ""))[:300])
                 return {"status": "released"}
+            if getattr(task,"span",None):
+                if not (task.finished and task.reviewing):
+                    raise ValueError("分组未通过独立复核。")
+                from core import lecture_groups
+                lecture_groups.checkpoint(plan)
+                workers.pop(worker_id)
+                plan["reviewed"]=True
+                self._activity(turn,plan["label"]+(" · 异常页复核通过" if task.review_pages else " · 本地校验通过")+"，已保存断点")
+                return {"status":"reviewed","message":plan["label"]+"已复核"}
             if task and (task.finished or (task.kind == "questions" and task.staged)):
                 plan["saving"] = True
                 turn["phase"] = "saving"
@@ -717,16 +798,26 @@ class Console:
                     result = {"status": "saved", "message": plan["label"] + "已完成。\n" + message}
                     with self.lock:
                         turn.setdefault("completed_scopes", {})[plan["scope"]] = result
+                        if plan.get("children"):
+                            from core import lecture_groups
+                            turn["plans"].pop(plan["task_id"],None)
+                            lecture_groups.clear_checkpoints(task)
                     return result
                 self._activity(turn, plan["label"] + " · 已保存核对通过的原题，整章仍待补齐")
                 return {"status": "partial", "message": "已保存核对通过的原题，整章仍待补齐。\n" + message,
                         "reason": str(values.get("status", "unknown"))}
             if plan.get("started"):
                 return {"status": "started", "message": "教材正在按章入库。可在任务进度查看。"}
+            if plan.get("children"):
+                paused=plan["summary_runs"]>=2
+                message="各组精讲已保留，"+("汇总已暂停，请稍后续跑。" if paused else "仅需用原任务编号重试汇总。")
+                self._activity(turn,message)
+                return {"status":"incomplete","message":message,"reason":"paused" if paused else "retry_summary"}
             self._activity(turn, plan["label"] + "未提交完整成果")
             return {"status": "incomplete", "message": plan["label"] + "未通过完整性检查，尚未保存。请核对缺页或工具报错。", "reason": str(values.get("status", "unknown"))}
         finally:
             with self.lock:
+                plan.pop("saving",None)
                 workers.pop(worker_id, None)
                 if not any(item.get("saving") for item in workers.values()):
                     turn["phase"] = "model"
@@ -794,7 +885,8 @@ class Console:
                     # when two subagents are reading page 1 of different decks.
                     blocks = [{"type": "text", "text": self._encode_tool_output(content.metadata, turn, reading=True)}]
                     for page, data in content.images:
-                        blocks.append({"type": "text", "text": f"{content.metadata['source']} · 课件第 {page} 页原图"})
+                        label="教材 PDF 物理页" if content.metadata["source"]=="book_original" else "课件第"
+                        blocks.append({"type": "text", "text": f"{content.metadata['source']} · {label} {page} 页原图"})
                         blocks.append({"type": "image", "mimeType": "image/png",
                                        "data": base64.b64encode(data).decode("ascii")})
                     result = {"content": blocks}
@@ -878,7 +970,7 @@ class Console:
                         scope = plan["scope"]
                         if scope[1:2] == ("lecture",):
                             for tid, pending in turn["plans"].items():
-                                if pending["scope"] == scope:
+                                if pending["scope"] == scope and not getattr(pending.get("task"),"span",None):
                                     return {"status": "ready", "task_id": tid, "task": pending["label"], "next": "study_worker"}
                             active = [p["scope"] for p in (*turn["plans"].values(), *turn["workers"].values())]
                             for other in (*active, *turn.get("completed_scopes", {})):

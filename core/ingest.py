@@ -80,6 +80,8 @@ def has_chapter_index(folder: str, row, kind: str = "") -> bool:
     role = "reference" if folder in EXAM_FOLDERS else TEXTBOOK_ROLE
     if not isinstance(extra, dict) or extra.get("chunk_scheme") != TEXTBOOK_CHUNK_SCHEME or row["role"] != role:
         return False
+    if extra.get("missing_pages") or extra.get("missing_chapters"):
+        return False
     if kind == "pdf" and pdf_fidelity.enabled():
         return bool(row["pdf_material_ready"])
     return True
@@ -624,12 +626,31 @@ def ingest_file(conn: sqlite3.Connection, path: Path, force: bool = False,
 
     # 扫描版 PDF：补一次 OCR
     scanned = res.meta.get("scanned_pages") or []
+    if fidelity_result is not None and fidelity_result["missing_pages"]:
+        missing = set(fidelity_result["missing_pages"])
+        fallback = pdf_fidelity.recover_scans(path, sorted(missing))
+        fixed = {b.page for b in fallback.blocks if b.text.strip()}
+        if fixed:
+            res.warnings[:] = [w for w in res.warnings if "本地识别未返回" not in w]
+            res.blocks[:] = [b for b in res.blocks if not (b.page in fixed and "识别未完成" in b.text)]
+            res.blocks.extend(fallback.blocks)
+            res.blocks.sort(key=lambda b: (b.page or 0,b.para or 0))
+            res.meta["ocr_pages"] += len(fixed)
+            # Do not mark an OCR fallback as a verified original layout row.
+            res.warnings.append(f"{len(fixed)} 页已通过本地备用 OCR 补读，图表和公式以原页为准。")
+        res.meta["missing_pages"] = sorted(missing-fixed)
+        res.warnings.extend(fallback.warnings)
     if scanned and with_ocr and kind == "pdf" and fidelity_result is None:
         try:
-            ocr_res = extract.ocr_pdf_pages(path, scanned)
+            ocr_res = (pdf_fidelity.recover_scans(path, scanned) if is_textbook else extract.ocr_pdf_pages(path, scanned))
             if ocr_res.blocks:
                 res.blocks.extend(ocr_res.blocks)
-                res.meta["ocr_pages"] = len(scanned)
+                res.meta["ocr_pages"] = len({b.page for b in ocr_res.blocks if b.text.strip()})
+            if is_textbook:
+                res.meta["missing_pages"] = ocr_res.meta.get("missing_pages",[])
+                res.blocks.extend(extract.Block(f"[原页 p.{i} 识别未完成]",page=i,para=1,kind="ocr")
+                                  for i in res.meta["missing_pages"])
+                res.blocks.sort(key=lambda b: (b.page or 0,b.para or 0))
             res.warnings.extend(ocr_res.warnings)
         except Exception as e:
             res.warnings.append(f"OCR 失败: {type(e).__name__}: {e}")
@@ -842,6 +863,25 @@ def ingest_file(conn: sqlite3.Connection, path: Path, force: bool = False,
 
         progress.stage("识别章节", note="书眉 + 章号单调（零模型调用）")
         chapters = _tb.detect_chapters(res.blocks, book_title=title)
+        if kind == "pdf":
+            nums = set(chapters.numbers())
+            toc, _ = _tb._parse_toc(res.blocks)
+            expected = set(toc)
+            # Scan two-column OCR tables of contents where the printed page
+            # number precedes the chapter. Do not infer boundaries from a TOC.
+            import re as chapter_re
+            for block in res.blocks:
+                if (block.page or 0)>30:
+                    continue
+                listed = chapter_re.findall(r"(?:^|\s)\d{1,4}\s*第\s*([一二三四五六七八九十百零〇两\d]{1,5})\s*章",block.text)
+                if len(set(listed))>=2:
+                    expected.update(n for x in listed if 0 < (n:=_tb._cn_to_int(x)) <= 500)
+            if len(nums) >= 2 and max(nums) <= 500:
+                expected.update(range(min(nums),max(nums)+1))
+            gaps = sorted(expected-nums)
+            tb_extra.update(missing_chapters=gaps, missing_pages=res.meta.get("missing_pages",[]))
+            if gaps:
+                res.warnings.append("教材目录与正文不一致，未建立章节索引："+"、".join(map(str,gaps))+"。精讲请通过教材原页核对。")
         source_chapters = {} if fidelity_result is not None else None
         chunks = _tb.cut_by_chapter(res.blocks, chapters, doc_meta=res.meta,
                                     source_chapters=source_chapters)

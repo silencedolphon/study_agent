@@ -16,7 +16,7 @@ import numpy as np
 from core import (coach_answer_span, coach_exam_answers, coach_question_audit, coach_question_pages, coach_workbook, config, crop_guard, db,
                   embed, extract, figures, ingest, multippt, question_bank, workbook_gate)
 from core.chunk import _hard_split_oversized
-from core import prompt_settings
+from core import prompt_settings, lecture_groups
 
 KINDS = {"lecture": "课件精讲", "questions": "摘取原题与答案", "terms": "重点名词",
          "exam": "考点聚焦", "selftest": "章节自测"}
@@ -34,6 +34,7 @@ _SLIDE_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="coach-slides
 _SLIDE_JOBS = {}
 _PROSE_ANSWERS = {"definition", "short", "written", "calculation", "case", "other"}
 _PAGE_TOOLS = {
+    "coach_draft": ("复核或汇总精讲时，按课件编号和页码查看已写正文", {"source":{"type":"string"},"page":{"type":"integer","minimum":1}}, ("source","page")),
     "coach_sources": ("查看选定原件、章节切块范围和已有题目数", {}, ()),
     "coach_locate_questions": ("为一份原件给出本章题目、答案和边界的候选页段。摘题时先调用它",
                                {"source": {"type": "string"}, "offset": {"type": "integer", "minimum": 0}}, ("source",)),
@@ -98,7 +99,7 @@ _TERMS_PROMPT = """逐一查看本章教材切块和登记的课件。重点名�
 双语标注和释义可以在同一处，也可以分布在本章教材和课件的不同位置；分处时先核对它们确实指向同一概念，并分别在 refs 中引用已读的原页或教材切块。
 每个概念只提交一条。title 填「中文术语（English term）」，由看板生成标题；body 用 Markdown 写忠于原文的释义，保留原文限定条件。只采用原件里已经给出的双语和释义，缺一项就跳过，禁止自行翻译或补写定义。核对后没有合格项时，如实说明已查阅范围及结果。"""
 
-_LECTURE_TEXTBOOK_CITATIONS = """课件精讲的「教材对应」按每条表述追溯完整出处。coach_find 命中只用于定位；用 coach_read 读取 book 对应切块，并向前、向后查相邻切块，直到确认与该表述有关的内容从哪里开始、在哪里结束。定义、适用条件、推导步骤、例题过程以及续图续表都可能分布在不同页。看到本页最后一句、最后一个公式或结论时，仍须检查前页是否有开头、后页是否有续文。
+_LECTURE_TEXTBOOK_CITATIONS = """引用教材时就近标注，不另设逐页教材摘录。每条教材表述追溯完整出处。coach_find 命中只用于定位；用 coach_read 读取 book 对应切块，并向前、向后查相邻切块，直到确认与该表述有关的内容从哪里开始、在哪里结束。定义、适用条件、推导步骤、例题过程以及续图续表都可能分布在不同页。看到本页最后一句、最后一个公式或结论时，仍须检查前页是否有开头、后页是否有续文。
 在对应句子后标出支撑该表述的完整、最小页码范围。连续跨页写「教材印刷页 226–227」或「教材 PDF 物理页 239–240」，单页写「教材印刷页 226」。这些数字只是格式示例。分布在不连续的页段时，每段单列并重复页码类型，例如「教材印刷页 226–227、教材印刷页 230」。不要只引用命中的一页或最后一页，也不要把中间无关页一并算入。仅在核实印刷页码后使用印刷页；从 source_ref（coach_read 返回的 ref）确认的 p. 页码属于 PDF 物理页，不能当作印刷页。工具只给出了宽泛的切块页段且无法核实准确页码时，保留教材 refs，并说明页码未核实，不猜起止页或换算偏移。
 refs 同步覆盖所有支撑表述且实际读过的教材切块，source 为 book，start/end 填切块序号。每条 refs 最多覆盖 16 个连续切块，超过或不连续时分条提交。提交每节前逐项核对正文页码和 refs，确保起始页、结束页和实际使用的续页均已覆盖。"""
 
@@ -280,9 +281,11 @@ _TASK_POLICY = (
     "生成内容的公式用 LaTeX，保留书页、PDF 物理页、幻灯片与教材切块之间的区别。"
 )
 _TASK_TEMPLATE = "使用 Personal Study Coach 为《{chapter}》生成 {feature}。{policy}\n{instructions}\n{schema}"
-_LECTURE_PROMPT = """按课件页序精讲，用教材补足看懂课件所需的定义、前提、机制、推导、例题和适用条件。假设读者第一次学这个知识点。先讲它解决什么问题，再逐项追问：为什么会这样，为什么要满足这个条件，从这一步到下一步依据什么，条件变了会怎样？对机制交代触发条件、中间环节及其因果联系，直到能解释可观察结果。对公式写清符号、起点、使用的原理和关键变换，并说明结论在哪些条件下成立。对可能混淆的概念，举一个短例、反例或对照，指明判断依据。以实际知识点需要的深度讲解。
+_LECTURE_PROMPT = """按页对照原图精讲。读者已经看得见课件。先找出读者只看原页最难自己连起来的两个知识点，开头一两句直接讲清它们怎样联系、为什么能推出这个结果。可从前一页的条件引出本页的变化，或指出两个相似概念在哪个条件下产生不同结果。不要用目录、问题、课件复述或答案清单开场。
+例如课件已写“大分子先洗脱，小分子后洗脱”，开头可写“在没有吸附干扰时，小分子能进入更多凝胶孔，在孔里停留得更久。大分子可进入的孔少，反而先随流动相流出。”无需再抄定义、逐项描述图面、设问自答。
+每页只讲新增加的理解。简单页一句承接即可，常规页用一个短段；难页可用几步把因果、推导或判别依据讲透，保留影响结论的条件、图中证据和例外。公式指出变量怎样影响结果，图表解释差异从何而来。不要为压缩篇幅省略关键一步。与上页重复的内容只点明变化。确有增益的次要例子、延伸推导或拓展放在正文末尾，统一用独立一行的 Markdown 二级标题「## 补充」分隔；没有就省略。读者不展开补充也能理解主线。
 对课件和教材没有直接给出、但可由已知内容推出的结论，标为「推导」或「拓展解释」，逐步呈现读者可以复核的前提、依据、中间步骤和结论。证据不足或存在例外时说清适用范围和不确定处。不能只重复幻灯片、罗列结论、用「显而易见」跳过关键步骤，或将推导出的表述归为教材原话。引用本课件其他页面的知识点时，按已读取的课件原页编号在相应句旁注明「课件第 12 页」这样的明确页码，多页分列。不要只写“上文”“前面讲过”，不要将教材、习题集或其他课件的页码当成本课件页码。标题中的公式请用单个美元符号成对包围。每写完 1–3 节就提交这批，然后继续。"""
-_LECTURE_MEMORY_PROMPT = """每份课件的全部页面讲解完成后，另写一节「记忆清单」，放在这份课件精讲末尾。回顾该份精讲涉及的全部内容，提炼所有值得闭卷回忆、常考或容易混淆的要点。逐条给出可自查的具体表述，包括关键条件、顺序、区别或例外。可用短问短答、对照表或编号步骤。学科决定清单内容，例如药理学的药名、靶点或机制、适应症、不良反应与代表药物；药物化学的结构、药效团和构效关系；生理学的触发条件、过程、调节和结果；涉及计算时还应列公式、符号、单位及适用条件。只选择本份课件讲到且有依据的内容，重要术语和条件写完整。每条要点、每行表格和独立公式旁都要写对应的本课件原页，如「课件第 12 页」。多页依据分别注明，逐条核对页码与实际讲解内容，不能只在末尾列出引用。教材页码另标「教材印刷页」，不得编造无法核实的页码。"""
+_LECTURE_MEMORY_PROMPT = """每份课件的全部页面讲解完成后，另写一节「记忆清单」，放在这份课件精讲末尾。先用一两句话串起整份课件的主线。跨页合并同一原理，把最有用的因果关系、判断条件和关键区别放在前面。按主题提炼少量能帮助回忆的具体线索，如结构如何影响作用、机制如何决定用途、条件改变会怎样影响结果。必要时用短对照表。不要逐页复述、罗列所有定义或重复出题。只选择本份课件讲到且有依据的内容，重要术语和条件写完整。每条要点、每行表格和独立公式旁都要写对应的本课件原页，如「课件第 12 页」。多页依据分别注明，逐条核对页码与实际讲解内容，不能只在末尾列出引用。教材页码另标「教材印刷页」，不得编造无法核实的页码。"""
 _EXAM_PROMPT = """先完成题库拟答阶段，再读取并分析题库里的实际题目及选定材料。区分原文答案、AI 参考答案和无法可靠拟答的题。AI 参考答案用于理解解法和所考知识，引用时标「AI 参考答案」，考试范围、题目频次和教师要求应依据实际资料。按本次考试范围、独立历年卷、作业和课堂测验分类，给出 P0/P1/P2、代表题型、依据和训练方式。未指定考试范围、缺少历年真题或存在无法拟答的题时交代样本局限，样本频次与推断分列，不编概率。"""
 _EXAM_ANSWERS_PROMPT = """调用 coach_sources 后，先用 coach_exam_answer_batch 领取本章没有原文或现存 AI 参考答案的原题。逐题按题干、选项、所附数据和可核对的课程资料拟写参考答案。选择题给选项及依据，计算题给公式、关键步骤及有单位的结果，主观题按问给答题要点。保留限定条件，只讨论题面中的学科知识。将整批用 coach_save_exam_answers 提交，逐题提供原 id、solvable=true、answer（最多 700 字）及 0 到 1 之间且大于 0 的 confidence。有必要的图表、公式或选项无法确认时，填 solvable=false 和具体缺失的 reason。核对每批工具反馈并修正拒收，继续领取下一批，直到工具显示 remaining=0，再用 coach_list_questions 按次序读取题库，开始考点研判。"""
 _EXAM_TAGS_PROMPT = """读取原题时，为 needs_exam_tag=true 的题确定最主要的具体考法。结合题干与可信答案，以本章考点研判中的同一知识结构命名。相同考法尽量复用 tag_labels 中已有标签或本轮先前提交的名称，避免同义标签和仅按题型命名。每个标签须为 4–10 字、包含中文、无标点与题号，例如「受体竞争拮抗」「清除率计算」「静息电位形成」。用 coach_save_exam_tags 分批提交原 id 和 tag。题意不足以确认考查对象时给具体 reason。逐页读取并处理，直到 remaining_tags=0 或标签提交返回 remaining=0。复习者可以按这些考点和题型筛选原题。"""
@@ -358,7 +361,27 @@ def discover(conn, args):
              if text in (chapter["label"]+" "+chapter["source"]).casefold()]
     found += [{"file":file,"category":"待入库教材"} for file in catalog["textbooks_pending"] if text in file.casefold()]
     found += [item for item in catalog["sources"] if text in (item["file"]+" "+item["category"]).casefold()]
-    return {"has_chapters":bool(catalog["chapters"]),"matches":found[offset:offset+36],
+    # The same deck can be numbered differently from its textbook.
+    for item in found:
+        if item.get("category") != "课件":
+            continue
+        name = re.sub(r"[\W_]+","",Path(item["file"]).stem)
+        exact = [c["key"] for c in catalog["chapters"]
+                 if len(label:=re.sub(r"^第\s*\d+\s*章\s*","",c["label"]))>=3 and label in name]
+        if exact:
+            item["suggested_chapters"]=exact
+    alerts = []
+    for row in conn.execute("SELECT title,extra,warnings FROM documents WHERE role='textbook' AND status='partial'"):
+        info=json.loads(row["extra"] or "{}")
+        alerts.append({"book":row["title"],"missing_chapters":info.get("missing_chapters",[]),
+                       "check_original":(row["warnings"] or "")[-330:]})
+    for title in {c["source"] for c in catalog["chapters"]}:
+        numbers={int(c["key"].split(":")[1]) for c in catalog["chapters"] if c["source"]==title}
+        if numbers and max(numbers)<=500:
+            missing=sorted(set(range(min(numbers),max(numbers)+1))-numbers)
+            if missing:
+                alerts.append({"book":title,"missing_chapters":missing,"action":"从教材原件查看目录与缺失章"})
+    return {"has_chapters":bool(catalog["chapters"]),"matches":found[offset:offset+36],"textbook_alerts":alerts,
             "next_offset":offset+36 if offset+36<len(found) else None}
 
 
@@ -577,6 +600,9 @@ class Task:
         self.book_rows = _chapter_rows(conn, self.chapter)
         if not self.book_rows:
             raise ValueError("这一章没有可读的教材切块。")
+        self.book_guide = []
+        if self.kind=="lecture" and integrated:
+            self.book_rows,self.book_guide=lecture_groups.book_index(conn,self.chapter,self.book_rows)
         self.book_stamp = [(r["id"], db.sha256_text(r["text"])) for r in self.book_rows]
         self.pages = {}
         self.opened = set()
@@ -596,7 +622,7 @@ class Task:
         self.lock = RLock()
         self.db_path = Path(config.DB_PATH)
         self.raw_dir = Path(config.RAW_DIR).resolve()
-        if self.kind == "questions" and not workbook:
+        if (self.kind == "questions" or self.kind == "lecture" and integrated) and not workbook:
             book_id = int(self.chapter.split(":", 1)[0])
             row = conn.execute("SELECT abs_path FROM documents WHERE id=?", (book_id,)).fetchone()
             book_path = Path(row["abs_path"]).resolve()
@@ -655,7 +681,8 @@ class Task:
         if self.kind == "questions":
             schema = prompt_settings.get("coach_question_sources", _QUESTION_SOURCE_PROMPT) + "\n" + schema
         if self.integrated and self.kind == "lecture":
-            schema += ' 每节另附 outline 字符串数组表示章节内的完整主题路径，深度随知识结构决定。每张课件页独立一节：字段 slide={source,start} 指定实际阅读的课件页；正文只精讲该页，相关教材与考法放到这页说明。按课件原先页序提交。'
+            schema += "\n"+prompt_settings.get("coach_lecture_quality",lecture_groups.RUBRIC)
+            schema += ' 每节另附 outline 字符串数组表示章节内的完整主题路径，深度随知识结构决定。每张课件页独立一节：字段 slide={source,start} 指定实际阅读的课件页；正文以该页为锚点，前后页只在建立联系时引用。按课件原先页序提交。'
             schema += ' 多张幻灯片拼在一页的课件会拆成单张。使用拆开后的页号。coach_read 按顺序同时提供文本和 PDF/PPTX 原页图，逐页直接看图，不要把文字层当成全部信息。对曲线、图例、表格、公式和纯图页核实图中条件与结论。需要放回上下文时可调用 coach_picture。若出现 image unavailable 或图片缺失，重新读取单页，仍不可用时明确报告文件、页码及工具原因，禁止猜图、调用入库识图或改存笔记。'
         if self.integrated and self.kind == "questions":
             schema += ' 遇到图、表或纯图题时，用 coach_picture 核对题干及答案原图。提交 figures 或 answer_figures 数组，每项为 {page,kind,bbox}，kind 取 image 或 table，bbox 为观看原页时左上和右下坐标 [x0,y0,x1,y1]（0–1 归一化）。当答案文字不全或不能从文字确定起止时，核对原图，并在答案涉及的每页用 answer_figures 保存从题号到下一题之前的完整原文裁片。按题号匹配所有跨页内容。'
@@ -698,7 +725,7 @@ class Task:
         return [{"name": name, "description": title, "inputSchema": {"type": "object", "properties": props,
                  "required": list(required), "additionalProperties": False}}
                 for name, (title, props, required) in _PAGE_TOOLS.items()
-                if (name != "coach_list_questions" or self.kind in ("exam", "selftest"))
+                if (name!="coach_draft" or self.kind=="lecture") and (name != "coach_list_questions" or self.kind in ("exam", "selftest"))
                 and (name not in ("coach_exam_answer_batch", "coach_save_exam_answers", "coach_save_exam_tags", "coach_exam_method")
                      or self.kind == "exam")
                 and (name not in ("coach_locate_questions", "coach_question_inventory") or self.require_question_coverage)]
@@ -711,7 +738,7 @@ class Task:
     def lecture_images(self, result):
         """Render the same versioned slides used by the reader, without an API call."""
         key = result["source"]
-        if not self.visual_deck(key):
+        if not self.visual_deck(key) and not (key=="book_original" and self.kind=="lecture" and self.sources[key]["kind"]=="pdf"):
             return []
         images = []
         for row in result["units"]:
@@ -723,6 +750,8 @@ class Task:
                 raise ValueError(f"{ref['name']} 第 {page} 页原图读取失败：{exc}。请重读该页，勿改用资料入库。") from exc
             images.append((page, data))
         self.picture_checked.update((key, page) for page, _ in images)
+        if getattr(self,"reviewing",False):
+            self.review_seen.update((key,page) for page,_ in images)
         return images
 
     def _file_pages(self, key, start, stop):
@@ -738,7 +767,7 @@ class Task:
                 for page in range(start, min(stop, total) + 1):
                     if page not in cache:
                         text = document[page - 1].get_text(sort=True)
-                        if len(text.strip()) < 20 and not self.visual_deck(key):
+                        if len(text.strip()) < 20 and not self.visual_deck(key) and not (key=="book_original" and self.kind=="lecture"):
                             ocr = extract.ocr_pdf_pages(path, [page])
                             text += "\n" + "\n".join(b.text for b in ocr.blocks)
                         cache[page] = text.strip()
@@ -917,7 +946,7 @@ class Task:
                 rows.append({"unit": i, "text": text[i], "kinds": sorted(candidates[i])})
         elif key == "book":
             total = len(self.book_rows)
-            rows = [{"unit": i, "ref": self.book_rows[i-1]["source_ref"], "text": self.book_rows[i-1]["text"]}
+            rows = [{"unit": i, "chapter": self.book_rows[i-1]["heading_path"], "ref": self.book_rows[i-1]["source_ref"], "text": self.book_rows[i-1]["text"]}
                     for i in range(start, min(start + count - 1, total) + 1)]
         else:
             stop = start + count - 1
@@ -988,6 +1017,9 @@ class Task:
         else:
             self._file_pages(key, 1, 1)
             hits = matching(sorted(self.pages[key].items()))
+        if key=="book" and self.book_guide:
+            for hit in hits:
+                hit["chapter"]=self.book_rows[hit["unit"]-1]["heading_path"]
         return {"source": key, "matches": hits, "limited": len(hits) == 20}
 
     def _ref(self, key, start, end):
@@ -1002,6 +1034,8 @@ class Task:
                        label="、".join(dict.fromkeys(r["source_ref"] for r in self.book_rows[start-1:end] if r["source_ref"])))
         else:
             ref.update(file=source["file"], kind=source["kind"], version=":".join(map(str, source["version"])))
+            if key=="book_original" and self.kind=="lecture" and source["kind"]=="pdf":
+                ref["label"]=f"p.{start}" if start==end else f"p.{start}-{end}"
         return ref
 
     def _answer_span(self, key, number, start, end, part):
@@ -1293,10 +1327,23 @@ class Task:
                     clean.update(slide=page, outline=rank)
                 if self.kind == "selftest":
                     clean["answer"] = _bounded_text(item.get("answer"), 5000)
+                if self.kind=="lecture":
+                    lecture_groups.validate(self,clean)
+                    if getattr(self,"span",None):
+                        self.repairs.discard(clean["slide"]["start"])
                 accepted.append(clean)
             except (ValueError, TypeError) as exc:
+                if getattr(self,"span",None) and isinstance(item,dict) and isinstance(item.get("slide"),dict):
+                    number=item["slide"].get("start")
+                    if type(number) is int and self.span[1]<=number<=self.span[2]:
+                        self.repairs.add(number)
                 rejected.append({"index": index, "reason": str(exc)})
-        self.staged.extend(accepted)
+        if self.kind=="lecture" and self.integrated:
+            def identity(r):
+                return (r["slide"]["file"],r["slide"]["start"]) if r.get("slide") else (r["scope"],0)
+            self.staged=list({identity(r):r for r in self.staged+accepted}.values())
+        else:
+            self.staged.extend(accepted)
         return {"accepted": len(accepted), "total_staged": len(self.staged), "rejected": rejected}
 
     def _verify_questions(self, coverage, conn):
@@ -1368,11 +1415,17 @@ class Task:
         self.question_coverage = checked
 
     def invoke(self, name, args, conn):
+        if name=="coach_draft" and self.kind=="lecture":
+            for row in self.staged:
+                slide=row.get("slide",{})
+                if slide.get("source")==args.get("source") and slide.get("start")==args.get("page"):
+                    return row
+            raise ValueError("没有这页草稿。")
         if name == "coach_sources":
             fields = ("name", "category") if self.require_question_coverage else ("name", "category", "chapter_pages")
             sources = {k: {f: v[f] for f in fields if f in v} for k, v in self.sources.items()
                        if k != "book" or not self.require_question_coverage}
-            return {"chapter": self.title, "sources": sources, "book_units": len(self.book_rows),
+            return {"chapter": self.title, "sources": sources, "book_units": len(self.book_rows), "book_index": self.book_guide,
                     "previous_outputs": [r["kind"] for r in library(conn, self.chapter)["outputs"]]}
         if name == "coach_locate_questions":
             return self.locate_questions(args.get("source"), args.get("offset", 0))
@@ -1418,6 +1471,19 @@ class Task:
                 self._verify_questions(args.get("coverage"), conn)
             if self.kind == "lecture":
                 covered = {(row["slide"]["source"], row["slide"]["start"]) for row in self.staged if row.get("slide")}
+                if getattr(self,"span",None):
+                    key,lo,hi=self.span
+                    needed={(key,i) for i in range(lo,hi+1)}
+                    if covered!=needed:
+                        raise ValueError(f"本组尚缺：{sorted(needed-covered)}")
+                    if self.repairs:
+                        raise ValueError(f"尚有被拒收的页面需要重新提交：{sorted(self.repairs)}")
+                    if self.reviewing and self.visual_deck(key):
+                        missing={(key,i) for i in self.review_pages}-self.review_seen
+                        if missing:
+                            raise ValueError(f"复核请重读异常页原图：{sorted(missing)}")
+                    self.finished=True
+                    return {"verified_pages":len(covered)}
                 memories = {row["scope"] for row in self.staged if row.get("section_kind") == "memory"}
                 for key, src in self.sources.items():
                     if src["category"] != "课件":
@@ -1447,13 +1513,18 @@ class Task:
         raise ValueError("当前任务没有这个工具。")
 
     def commit(self, conn):
+        if getattr(self,"span",None):
+            raise ValueError("分组草稿不得单独覆盖整份精讲。")
         if self.integrated and self.kind == "lecture" and not self.finished:
             raise ValueError("逐页精讲和记忆清单尚未通过完整性核对，不覆盖现有讲义。")
         if not self.staged and not (self.kind == "questions" and self.finished):
             raise ValueError("本轮没有通过核对的成果可保存。")
         if self.raw_dir != Path(config.RAW_DIR).resolve() or self.db_path != Path(config.DB_PATH):
             raise ValueError("学科已切换，请回到原学科。")
-        if [(r["id"], db.sha256_text(r["text"])) for r in _chapter_rows(conn, self.chapter)] != self.book_stamp:
+        current = _chapter_rows(conn,self.chapter)
+        if self.book_guide:
+            current,_=lecture_groups.book_index(conn,self.chapter,current)
+        if [(r["id"], db.sha256_text(r["text"])) for r in current] != self.book_stamp:
             raise ValueError("教材章节已更新，请重新启动任务。")
         for source in self.sources.values():
             if "path" in source and _version(source["path"]) != source["version"]:

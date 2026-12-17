@@ -33,7 +33,7 @@ function coachTextbookPageMatches(text, before='', hasBookRef=false){
 }
 
 function coachLessonText(section){
-  const book = section.refs?.filter(ref=>ref.source==='book') || [];
+  const book = section.refs?.filter(ref=>ref.source==='book' || ref.source==='book_original') || [];
   const ranges = book.flatMap(ref=>Array.from(String(ref.label || '').matchAll(/p\.\s*(\d+)(?:\s*[-–—]\s*(\d+))?/gi),
     ([,start,end])=>start+':'+(end || start)));
   return `<div class="coach-text"${book.length?` data-coach-book="${esc(ranges.join(','))}"`:''}>${coachMarkdown(section.body)}</div>`;
